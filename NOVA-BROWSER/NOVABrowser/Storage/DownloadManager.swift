@@ -194,6 +194,8 @@ private final class SegmentedDownloadEngine: NSObject, URLSessionDataDelegate {
         config.httpMaximumConnectionsPerHost = 8
         config.timeoutIntervalForRequest = 30
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
         return URLSession(configuration: config, delegate: self, delegateQueue: queue)
     }()
 
@@ -408,7 +410,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private let partsDirectory: URL
     private let indexURL: URL
 
-    private static let safariUA = "Mozilla/5.0 (iPad; CPU OS 15_8 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Mobile/15E148 Safari/604.1"
+    private static let safariUA = "Mozilla/5.0 (iPad; CPU OS 15_8 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 CriOS/131.0.6778.103 Safari/605.1.15"
     private static let maxThreadsPerDownload = 4
     private static let minBytesForSegmentation: Int64 = 524_288
 
@@ -429,6 +431,8 @@ final class DownloadManager: NSObject, ObservableObject {
         config.httpMaximumConnectionsPerHost = 8
         config.timeoutIntervalForRequest = 30
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
         return URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }()
 

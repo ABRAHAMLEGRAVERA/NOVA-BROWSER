@@ -8,10 +8,187 @@ struct TranslationTextNode: Codable {
 enum PageTranslatorService {
     private static let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 14
-        config.httpMaximumConnectionsPerHost = 4
+        config.timeoutIntervalForRequest = 16
+        config.httpMaximumConnectionsPerHost = 6
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
         return URLSession(configuration: config)
     }()
+
+    /// Built-in high-frequency English -> Spanish catalog for e-commerce (Amazon), web navigation,
+    /// forms, buttons, and modal dialogs so common UI labels translate instantaneously and reliably.
+    static let englishToSpanishCatalog: [String: String] = [
+        // Navigation & Header
+        "all": "Todo",
+        "search": "Buscar",
+        "search amazon": "Buscar en Amazon",
+        "deliver to": "Enviar a",
+        "hello, sign in": "Hola, identifícate",
+        "sign in": "Iniciar sesión",
+        "sign out": "Cerrar sesión",
+        "log in": "Iniciar sesión",
+        "log out": "Cerrar sesión",
+        "create account": "Crear cuenta",
+        "account & lists": "Cuenta y listas",
+        "your account": "Tu cuenta",
+        "returns & orders": "Devoluciones y pedidos",
+        "orders": "Pedidos",
+        "cart": "Carrito",
+        "shopping cart": "Carrito de compras",
+        "today's deals": "Ofertas del día",
+        "best sellers": "Más vendidos",
+        "new releases": "Novedades",
+        "customer service": "Servicio al cliente",
+        "registry": "Listas de regalos",
+        "gift cards": "Tarjetas de regalo",
+        "sell": "Vender",
+        "home": "Inicio",
+        "menu": "Menú",
+        "back to top": "Volver arriba",
+        "back to results": "Volver a los resultados",
+        // Product Page & Buying Actions
+        "add to cart": "Agregar al carrito",
+        "added to cart": "Agregado al carrito",
+        "buy now": "Comprar ahora",
+        "proceed to checkout": "Proceder al pago",
+        "go to cart": "Ir al carrito",
+        "see all buying options": "Ver todas las opciones de compra",
+        "add to list": "Agregar a la lista",
+        "add to wish list": "Agregar a la lista de deseos",
+        "in stock": "Disponible",
+        "out of stock": "Agotado",
+        "currently unavailable": "No disponible por el momento",
+        "temporarily out of stock": "Temporalmente agotado",
+        "only 1 left in stock": "Solo queda 1 disponible",
+        "free delivery": "Envío GRATIS",
+        "free shipping": "Envío gratis",
+        "free returns": "Devoluciones GRATIS",
+        "returns": "Devoluciones",
+        "ships from": "Enviado desde",
+        "sold by": "Vendido por",
+        "payment": "Pago",
+        "secure transaction": "Transacción segura",
+        "quantity": "Cantidad",
+        "quantity:": "Cantidad:",
+        "qty": "Cant.",
+        "qty:": "Cant.:",
+        "price": "Precio",
+        "price:": "Precio:",
+        "list price": "Precio de lista",
+        "list price:": "Precio de lista:",
+        "save": "Guardar",
+        "color": "Color",
+        "color:": "Color:",
+        "size": "Tamaño",
+        "size:": "Tamaño:",
+        "style": "Estilo",
+        "style:": "Estilo:",
+        "brand": "Marca",
+        "brand:": "Marca:",
+        "sponsored": "Patrocinado",
+        "prime": "Prime",
+        "new": "Nuevo",
+        "used": "Usado",
+        // Product Details & Reviews
+        "about this item": "Acerca de este artículo",
+        "product details": "Detalles del producto",
+        "product information": "Información del producto",
+        "product description": "Descripción del producto",
+        "technical details": "Detalles técnicos",
+        "additional information": "Información adicional",
+        "frequently bought together": "Comprados juntos con frecuencia",
+        "customers who bought this item also bought": "Clientes que compraron este artículo también compraron",
+        "compare with similar items": "Comparar con artículos similares",
+        "customer reviews": "Opiniones de clientes",
+        "customer questions & answers": "Preguntas y respuestas de clientes",
+        "top reviews": "Mejores opiniones",
+        "verified purchase": "Compra verificada",
+        "helpful": "Útil",
+        "report": "Reportar",
+        "global ratings": "calificaciones globales",
+        "write a customer review": "Escribir una opinión",
+        "see more reviews": "Ver más opiniones",
+        // Filters & Sorting
+        "filter": "Filtrar",
+        "filters": "Filtros",
+        "sort by": "Ordenar por",
+        "sort by:": "Ordenar por:",
+        "featured": "Destacados",
+        "price: low to high": "Precio: de menor a mayor",
+        "price: high to low": "Precio: de mayor a menor",
+        "avg. customer review": "Opinión media de los clientes",
+        "newest arrivals": "Lo más nuevo",
+        "clear": "Limpiar",
+        "apply": "Aplicar",
+        "reset": "Restablecer",
+        "results": "Resultados",
+        "departments": "Departamentos",
+        "climate pledge friendly": "Compromiso Climático",
+        // Dialogs, Popups, Cookies & General Controls
+        "accept": "Aceptar",
+        "accept all": "Aceptar todo",
+        "accept cookies": "Aceptar cookies",
+        "reject all": "Rechazar todo",
+        "decline": "Rechazar",
+        "customize": "Personalizar",
+        "cookie preferences": "Preferencias de cookies",
+        "privacy": "Privacidad",
+        "terms": "Términos",
+        "terms of use": "Condiciones de uso",
+        "privacy notice": "Aviso de privacidad",
+        "continue": "Continuar",
+        "cancel": "Cancelar",
+        "close": "Cerrar",
+        "confirm": "Confirmar",
+        "done": "Listo",
+        "ok": "Aceptar",
+        "yes": "Sí",
+        "no": "No",
+        "submit": "Enviar",
+        "send": "Enviar",
+        "next": "Siguiente",
+        "previous": "Anterior",
+        "back": "Atrás",
+        "skip": "Omitir",
+        "learn more": "Más información",
+        "read more": "Leer más",
+        "show more": "Mostrar más",
+        "show less": "Mostrar menos",
+        "see more": "Ver más",
+        "see less": "Ver menos",
+        "see details": "Ver detalles",
+        "view all": "Ver todo",
+        "view more": "Ver más",
+        "select": "Seleccionar",
+        "choose": "Elegir",
+        "change": "Cambiar",
+        "edit": "Editar",
+        "delete": "Eliminar",
+        "remove": "Quitar",
+        "update": "Actualizar",
+        "refresh": "Recargar",
+        "loading": "Cargando",
+        "loading...": "Cargando...",
+        "please wait": "Por favor espera",
+        "error": "Error",
+        "retry": "Reintentar",
+        "try again": "Intentar de nuevo",
+        "something went wrong": "Algo salió mal",
+        "not found": "No encontrado",
+        "share": "Compartir",
+        "copy": "Copiar",
+        "download": "Descargar",
+        "play": "Reproducir",
+        "pause": "Pausar",
+        "settings": "Ajustes",
+        "help": "Ayuda"
+    ]
+
+    static func lookupLocalCatalog(_ text: String, targetLanguageCode: String) -> String? {
+        guard targetLanguageCode == "es" else { return nil }
+        let normalized = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return englishToSpanishCatalog[normalized]
+    }
 
     static func translateNodes(
         _ nodes: [TranslationTextNode],
@@ -19,28 +196,68 @@ enum PageTranslatorService {
     ) async -> [Int: String] {
         guard !nodes.isEmpty else { return [:] }
 
-        let chunks = makeBatches(from: nodes, maxCharsPerBatch: 1400, maxItemsPerBatch: 20)
         var results: [Int: String] = [:]
+        var uniqueTexts: [String] = []
+        var textToNodeIDs: [String: [Int]] = [:]
 
-        // Process batches with bounded concurrency (max 3 in flight for iPad Air 2 stability)
+        for node in nodes {
+            let trimmed = node.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+
+            if let instant = lookupLocalCatalog(trimmed, targetLanguageCode: targetLanguageCode) {
+                results[node.id] = instant
+                continue
+            }
+
+            if textToNodeIDs[trimmed] == nil {
+                uniqueTexts.append(trimmed)
+                textToNodeIDs[trimmed] = [node.id]
+            } else {
+                textToNodeIDs[trimmed]?.append(node.id)
+            }
+        }
+
+        guard !uniqueTexts.isEmpty else {
+            return results
+        }
+
+        let uniqueNodes = uniqueTexts.enumerated().map { TranslationTextNode(id: $0.offset, text: $0.element) }
+        let chunks = makeBatches(from: uniqueNodes, maxCharsPerBatch: 1800, maxItemsPerBatch: 30)
+        var uniqueTranslations: [Int: String] = [:]
+
+        // Process batches with bounded concurrency (max 4 in flight)
         var index = 0
         while index < chunks.count {
-            let end = min(index + 3, chunks.count)
+            let end = min(index + 4, chunks.count)
             let slice = Array(chunks[index..<end])
             await withTaskGroup(of: [Int: String].self) { group in
                 for batch in slice {
                     group.addTask {
-                        await translateBatch(batch, targetLanguageCode: targetLanguageCode)
+                        var translated = await translateBatch(batch, targetLanguageCode: targetLanguageCode)
+                        if translated.isEmpty {
+                            try? await Task.sleep(nanoseconds: 280_000_000)
+                            translated = await translateBatch(batch, targetLanguageCode: targetLanguageCode)
+                        }
+                        return translated
                     }
                 }
                 for await partial in group {
                     for (k, v) in partial {
-                        results[k] = v
+                        uniqueTranslations[k] = v
                     }
                 }
             }
             index = end
         }
+
+        for (uniqueIndex, originalText) in uniqueTexts.enumerated() {
+            guard let translatedText = uniqueTranslations[uniqueIndex],
+                  let targetIDs = textToNodeIDs[originalText] else { continue }
+            for nodeID in targetIDs {
+                results[nodeID] = translatedText
+            }
+        }
+
         return results
     }
 
@@ -73,7 +290,6 @@ enum PageTranslatorService {
         _ batch: [TranslationTextNode],
         targetLanguageCode: String
     ) async -> [Int: String] {
-        // Use a distinctive newline-separated marker that Google Translate preserves cleanly
         let markerPrefix = "NVX_"
         let taggedLines = batch.map { item -> String in
             let safeText = item.text.replacingOccurrences(of: "\n", with: " ")
@@ -87,7 +303,7 @@ enum PageTranslatorService {
         }
 
         var request = URLRequest(url: url)
-        request.setValue("Mozilla/5.0 (iPad; CPU OS 15_8 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("Mozilla/5.0 (iPad; CPU OS 15_8 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 CriOS/131.0.6778.103 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
 
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
@@ -121,7 +337,6 @@ enum PageTranslatorService {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { continue }
 
-            // Match [NVX_123] or slight whitespace variations like [ NVX_123 ]
             if let range = trimmed.range(of: #"\[\s*NVX_(\d+)\s*\]\s*"#, options: .regularExpression) {
                 let tag = String(trimmed[range])
                 let digits = tag.filter { $0.isNumber }
@@ -134,7 +349,6 @@ enum PageTranslatorService {
             }
         }
 
-        // Fallback positional alignment if line count matches batch size
         if map.isEmpty && lines.count == expectedIDs.count {
             for (idx, id) in expectedIDs.enumerated() {
                 let t = lines[idx].trimmingCharacters(in: .whitespacesAndNewlines)

@@ -23,8 +23,6 @@ struct MainBrowserView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let isCompact = geo.size.width < 680
-
             VStack(spacing: 0) {
                 TopToolbarView(
                     viewModel: viewModel,
@@ -49,12 +47,6 @@ struct MainBrowserView: View {
                             )
                     }
                 }
-
-                TabStripView(
-                    viewModel: viewModel,
-                    palette: palette,
-                    isCompactWidth: isCompact
-                )
 
                 // Main Viewport
                 ZStack(alignment: .top) {
@@ -131,10 +123,17 @@ struct MainBrowserView: View {
             isAddressFocused = true
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .background || phase == .inactive {
+            switch phase {
+            case .background:
+                viewModel.handleAppDidEnterBackground()
+            case .inactive:
                 viewModel.persistTabsSnapshot()
                 viewModel.flushPendingSettings()
                 viewModel.flushCookiesToDisk(force: true)
+            case .active:
+                viewModel.refreshSystemPowerActivity()
+            @unknown default:
+                break
             }
         }
         .sheet(isPresented: $viewModel.showTabSwitcher) {
@@ -263,6 +262,8 @@ struct MainBrowserView: View {
         Group {
             Button("") { isAddressFocused = true }
                 .keyboardShortcut("l", modifiers: .command)
+            Button("") { viewModel.createNewTab(isIncognito: viewModel.activeTab.isIncognito) }
+                .keyboardShortcut("t", modifiers: .command)
             Button("") { viewModel.closeTab(viewModel.activeTabID) }
                 .keyboardShortcut("w", modifiers: .command)
         }

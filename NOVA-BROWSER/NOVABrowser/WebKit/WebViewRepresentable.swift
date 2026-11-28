@@ -5,12 +5,25 @@ import WebKit
 final class WebViewHostContainer: UIView {
     weak var currentWebView: WKWebView?
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        if let wv = currentWebView, wv.frame != bounds {
+            wv.frame = bounds
+        }
+    }
+
     func display(webView: WKWebView) {
-        if currentWebView === webView { return }
+        if currentWebView === webView {
+            if webView.frame != bounds {
+                webView.frame = bounds
+            }
+            return
+        }
         UIView.performWithoutAnimation {
             currentWebView?.removeFromSuperview()
             currentWebView = webView
 
+            webView.scrollView.contentInsetAdjustmentBehavior = .never
             webView.translatesAutoresizingMaskIntoConstraints = false
             addSubview(webView)
             NSLayoutConstraint.activate([

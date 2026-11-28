@@ -1,10 +1,10 @@
-# MEJORAS REALIZADAS — NOVA Browser (Auditoría Profunda iPad Air 2 / iPadOS 15.8.9)
+# MEJORAS REALIZADAS — NOVA Browser (Auditoría y Optimización iPad Air 2 / iPadOS 15.8.9)
 
-Este documento resume la auditoría técnica completa y las optimizaciones aplicadas al proyecto Xcode **NOVA Browser**, manteniendo compatibilidad estricta con **iPad Air 2 (arm64 / A8X / 2 GB RAM)**, **iPadOS 15.8.9 (`IPHONEOS_DEPLOYMENT_TARGET = 15.0`)** y compilación en **CodeMagic (`xcode: latest`)**.
+Este documento resume todas las mejoras técnicas implementadas en el proyecto Xcode **NOVA Browser**, manteniendo compatibilidad estricta con **iPad Air 2 (arm64 / A8X / 2 GB RAM)**, **iPadOS 15.8.9 (`IPHONEOS_DEPLOYMENT_TARGET = 15.0`)** y compilación en **CodeMagic (`xcode: latest`)**.
 
 ---
 
-## 1. Archivos modificados y creados
+## 1. Archivos modificados
 
 - `NOVABrowser/App/AppDelegate.swift`
 - `NOVABrowser/Storage/PersistenceStore.swift`
@@ -13,6 +13,8 @@ Este documento resume la auditoría técnica completa y las optimizaciones aplic
 - `NOVABrowser/WebKit/WebViewPool.swift`
 - `NOVABrowser/WebKit/WebViewRepresentable.swift`
 - `NOVABrowser/Core/FilterListParser.swift`
+- `NOVABrowser/Core/PageTranslatorService.swift`
+- `NOVABrowser/Resources/ad_domains.txt`
 - `NOVABrowser/Resources/default_blocklist.json`
 - `NOVABrowser/ViewModels/BrowserViewModel.swift`
 - `NOVABrowser/Views/Browser/MainBrowserView.swift`
@@ -20,126 +22,78 @@ Este documento resume la auditoría técnica completa y las optimizaciones aplic
 - `NOVABrowser/Views/Library/PasswordsSheetView.swift`
 - `NOVABrowser/Views/Settings/SettingsView.swift`
 - `NOVABrowserTests/NOVABrowserTests.swift`
-- `MEJORAS-REALIZADAS.md` *(nuevo)*
+- `MEJORAS-REALIZADAS.md`
 
 ---
 
-## 2. Problemas encontrados durante la auditoría
+## 2. Interfaz de pestañas estilo Chrome (sin barra de pestañas visible)
 
-1. **Bloqueos en el hilo principal por E/S síncrona (`PersistenceStore`, `PrivacyDataManager`, `BrowserViewModel`)**:
-   - `PersistenceStore.save(...)` serializaba y escribía archivos JSON (`history.json`, `tabs_snapshot.json`, `settings.json`, `bookmarks.json`) de forma síncrona en el hilo principal.
-   - `BrowserViewModel.recordBlockedItems` guardaba `settings.json` en disco cada vez que se ocultaba un contenedor o se bloqueaba una petición.
-   - `PrivacyDataManager.syncCookiesToPersistentBackup()` ejecutaba `NSKeyedArchiver` sin limitación de frecuencia en *cada* `didFinish` de navegación (además de usar `NSKeyedUnarchiver.unarchiveTopLevelObjectWithData` obsoleto en iOS 15).
-2. **Caché HTTP por defecto insuficiente (`AppDelegate`)**:
-   - `URLCache.shared` mantenía el tamaño mínimo por defecto de iOS (~4 MB RAM / ~20 MB disco), generando recargas repetidas y errores parciales en páginas con muchos recursos o reproductores multimedia.
-3. **Captura errónea de manifiestos de vídeo como descargas (`WebViewRepresentable`)**:
-   - `decidePolicyFor navigationResponse` convertía cualquier respuesta con `!navigationResponse.canShowMIMEType` en `.download`, sin distinguir `isForMainFrame` ni excluir manifiestos/subtítulos de streaming (`.m3u8`, `.mpd`, `mpegurl`, `.vtt`).
-4. **Sobreescritura de `requestFullscreen` rompiendo controles propios en reproductores de terceros (`WebViewPool`)**:
-   - El hook temprano `novaEnterFullscreen` forzaba `video.webkitEnterFullscreen()` antes de probar el `requestFullscreen` nativo del contenedor (`origReqFS`), eliminando controles personalizados, selectores de episodio o subtítulos HTML/VTT en reproductores de terceros (JWPlayer, Video.js, Plyr, embeds de anime).
-5. **Carga excesiva de CPU/JS en YouTube y Shorts (`WebViewPool`)**:
-   - Un `MutationObserver` global observaba todo `document.body` (`subtree: true`, `attributes: true`) y lanzaba `sweepAdContainers()` con 18 selectores cada 180 ms incluso al deslizar Shorts.
-   - Un `setInterval(..., 400)` consultaba `location.href` constantemente.
-   - El salto de anuncios SSAI (`adVideo.currentTime` / `playbackRate = 16`) se reintentaba en bucle cada 180 ms sin control por anuncio, pudiendo provocar trabas o errores de buffering.
-   - El botón flotante HTML `#nova-yt-pip-fab` podía quedar superpuesto sobre subtítulos o controles en pantalla de Shorts/Watch cuando ya existe el botón nativo `pip.enter` en la barra superior de NOVA.
-   - `forceDarkModeToggleJS` se ejecutaba también dentro de `<iframe>` (`forMainFrameOnly: false`), aplicando doble/triple inversión CSS sobre reproductores embebidos.
-6. **User-Agent incompleto para reproductores modernos (`WebViewPool`)**:
-   - `applicationNameForUserAgent` usaba `"Version/15.6 Safari/605.1.15"` sin el token estándar `Mobile/15E148 Safari/604.1` esperado por varios reproductores HTML5 de iPadOS.
-7. **Reconstrucción innecesaria del contenedor SwiftUI al cambiar de pestaña (`MainBrowserView`)**:
-   - `.id(viewModel.activeTabID)` en `WebViewRepresentable` destruía y recreaba `WebViewHostContainer` en cada cambio de pestaña.
-8. **Traductor tras navegación SPA y accesibilidad en Split View (`WebViewPool`, `BrowserViewModel`, `TopToolbarView`)**:
-   - `__novaCollectTranslatableNodes()` reutilizaba nodos cacheados si el usuario navegaba dentro de una SPA sin recarga completa.
-   - En Split View estrecho (`< 500 pt`), el menú `⋯` solo permitía traducir al idioma predeterminado y no elegir otro idioma.
-9. **Navegación frágil desde Ajustes hacia Contraseñas (`SettingsView`, `PasswordsSheetView`)**:
-   - Se usaba `dismiss()` + `DispatchQueue.main.asyncAfter(deadline: .now() + 0.25)` en lugar de una navegación nativa estable.
-10. **Prevención de descargas duplicadas y seguridad de hilos (`DownloadManager`)**:
-    - Faltaba evitar descargas activas duplicadas para la misma URL y capturar una instantánea inmutable de `segments` antes de pasar al hilo de ensamblado final.
+- Se eliminó `TabStripView` de `MainBrowserView.swift` para ganar espacio vertical en pantalla y evitar la fila de pestañas visibles una tras otra.
+- La navegación entre pestañas se realiza desde el cuadro contador estilo Chrome (`[ N ]`) en `TopToolbarView.swift`, que abre `TabSwitcherView` con cuadrícula de pestañas abiertas, creación de pestaña normal (`+ Nueva`) o privada (`Privada`) y cierre individual o masivo.
+- También se añadieron accesos rápidos `"Nueva pestaña"` y `"Nueva pestaña privada"` en el menú `⋯` y atajo `Cmd + T`.
 
 ---
 
-## 3. Optimizaciones implementadas
+## 3. Carga rápida en primer plano (Amazon, imágenes y vídeo) + gestión inteligente de segundo plano
 
-- **Configuración de `URLCache.shared` en `AppDelegate`**: 16 MB en memoria y 96 MB en disco (`nova_url_cache`), evitando revalidaciones constantes de scripts/imágenes sin comprometer los 2 GB de RAM del iPad Air 2.
-- **E/S asíncrona en `PersistenceStore`**: todas las escrituras JSON pasan a una cola serial `com.novabrowser.persistence` (`.utility`) con lectura ordenada mediante `saveQueue.sync`.
-- **Respaldo de cookies optimizado (`PrivacyDataManager`)**: intervalo mínimo de 25 segundos durante navegación activa, serialización binaria `PropertyListSerialization` en segundo plano (eliminando APIs obsoletas) y guardado forzado al pasar la app a segundo plano o inactiva.
-- **Debounce de estadísticas del bloqueador (`BrowserViewModel`)**: `recordBlockedItems` agrupa escrituras a disco cada 2.5 s y vacía cambios pendientes al pasar a segundo plano.
-- **Cambio de pestañas sin reconstruir el host (`MainBrowserView`)**: se eliminó `.id(viewModel.activeTabID)` sobre `WebViewRepresentable` para reutilizar `WebViewHostContainer`.
-
----
-
-## 4. Mejoras aplicadas en YouTube y Shorts
-
-- Se eliminó el `MutationObserver` global sobre `document.body`; ahora solo se observa `#movie_player` / `.html5-video-player` por cambio de atributo `class`.
-- `sweepAdContainers` tiene *cooldown* de 1.8 s para no competir con la fluidez de scroll o cambio de Shorts.
-- Se reemplazó el sondeo agresivo cada 400 ms por hooks SPA (`yt-navigate-finish`, `yt-page-data-updated`, `popstate`, `hashchange`, `history.pushState/replaceState`) más respaldo ligero cada 1.5 s.
-- En **Shorts**, se pausa únicamente el `<video>` precargado que queda completamente fuera del viewport después de estabilizarse el scroll (`140 ms`), evitando cortes o desfase A/V al deslizar.
-- En anuncios SSAI sin botón de omitir, el salto de tiempo se ejecuta **una sola vez por identificador de anuncio** y solo cuando `readyState >= 2`, evitando bucles de error.
-- Se retiró el botón HTML superpuesto `#nova-yt-pip-fab` del DOM de YouTube; **Picture-in-Picture** se activa de forma limpia y consistente desde el icono `pip.enter` de la barra superior (disponible también en Split View estrecho), manteniendo despejados controles, menú de tres puntos (`⋮`), calidad, descripción y panel de comentarios con su botón `×`.
+- **Sin recortar recursos en primer plano**:
+  - `URLCache.shared` ampliado en `AppDelegate.swift` a **48 MB en RAM y 256 MB en disco** (`nova_url_cache`), acelerando carga de miniaturas en Amazon y el búfer al adelantar/retroceder vídeo.
+  - En `WebViewPool.swift`, `makeShieldAndVideoEndScript` sale de inmediato en `<iframe>` secundarios sin `<video>` (widgets y scripts de páginas como Amazon), evitando trabajo innecesario durante la carga.
+  - Se activó `allowsExpensiveNetworkAccess = true` y `allowsConstrainedNetworkAccess = true` en `DownloadManager`, `SegmentedDownloadEngine` y `PageTranslatorService`.
+  - Se añadió `ProcessInfo.processInfo.beginActivity(options: [.userInitiated], ...)` en `BrowserViewModel` mientras hay reproducción de vídeo o descargas activas, reduciendo la restricción agresiva cuando el iPad está en **Modo de bajo consumo** *(nota: iPadOS no permite a ninguna app desactivar el Modo de bajo consumo del sistema, pero `beginActivity` + `AVAudioSession(.playback)` le indican al sistema prioridad de vídeo/descargas)*.
+- **Ahorro al salir / pasar a segundo plano (`scenePhase == .background`)**:
+  - `BrowserViewModel.handleAppDidEnterBackground()` guarda pestañas, ajustes y cookies al instante y llama a `webViewPool.trimMemoryForBackground(keepingActiveVideoTabID:)`.
+  - Libera todas las pestañas inactivas en segundo plano, pero **mantiene cargada la pestaña activa si tiene vídeo (`hasVideoOnPage == true`)** y mantiene vivas las descargas activas, evitando pantalla negra o recarga al volver a NOVA.
 
 ---
 
-## 5. Mejoras aplicadas para reproductores de terceros (anime, HTML5, HLS)
+## 4. Reproductores de vídeo, aviso de compatibilidad y encuadre en rotación
 
-- **`decidePolicyFor navigationResponse`**: nunca desvía manifiestos HLS/DASH/subtítulos (`.m3u8`, `.mpd`, `.vtt`, `mpegurl`) ni subframes embebidos hacia descargas automáticas; solo descarga respuestas no renderizables cuando `isForMainFrame == true` o hay `Content-Disposition: attachment`.
-- **Fullscreen respetuoso con controles propios**: `novaEnterFullscreen` intenta primero `requestFullscreen` nativo del elemento contenedor (compatible con `isElementFullscreenEnabled = true` desde iOS 15.4) para conservar controles personalizados y subtítulos HTML, recurriendo a `video.webkitEnterFullscreen()` solo como respaldo o cuando el objetivo es `<video>` directamente.
-- **Aislamiento de modo oscuro web en `<iframe>`**: `forceDarkModeToggleJS` ahora solo actúa en el documento superior (`window.top === window.self`), evitando inversiones múltiples o pérdida de superficie de vídeo en reproductores embebidos.
-- **User-Agent Safari iPadOS coherente**: `Version/15.6 Mobile/15E148 Safari/604.1` (y `Version/16.6` en modo escritorio macOS Safari) para reducir rechazos falsos de "navegador antiguo" sin suplantar motores incompatibles.
-
----
-
-## 6. Mejoras de rendimiento y memoria (iPad Air 2 — 2 GB RAM)
-
-- Límite de hasta 4 `WKWebView` activas simultáneas en `WebViewPool` con expulsión inmediata de pestañas en segundo plano ante `didReceiveMemoryWarningNotification`.
-- Eliminación de capas compositoras forzadas sobre `<video>` y reducción de `MutationObserver`/timers JS en segundo plano.
-- Escrituras de disco fuera del hilo principal (`PersistenceStore`, `PrivacyDataManager`).
-- `URLCache` acotado (16 MB RAM / 96 MB disco) para evitar crecimiento descontrolado en memoria.
+- **Alineación exacta de vídeo y botones tras rotación / pantalla horizontal**:
+  - `WebViewRepresentable.swift`: se añadió `layoutSubviews()` en `WebViewHostContainer` para sincronizar `webView.frame = bounds` en cada cambio de orientación, y `contentInsetAdjustmentBehavior = .never` (en `WebViewRepresentable` y `WebViewPool`) para eliminar desplazamientos horizontales hacia la izquierda con desfase de toque hacia la derecha.
+  - Se eliminó el bloqueo CSS temporal `__nova-resizing` de 200 ms durante el giro y se mantuvo la notificación limpia `orientationchange -> resize` para un ajuste rápido entre vertical y horizontal (YouTube, anime y webs generales).
+- **User-Agent moderno sin token `Mobile/`**:
+  - `applicationNameForUserAgent` actualizado a `Version/17.4 CriOS/131.0.6778.103 Safari/605.1.15` (y `Version/17.4` en modo escritorio). Al omitir `Mobile/`, YouTube mantiene la vista tablet/escritorio (`www.youtube.com`) donde aparece el menú de calidad, y `CriOS/131...` reduce los avisos falsos de compatibilidad Chrome/Safari.
+- **YouTube Shorts (menú de tres puntos `⋮` y calidad)**:
+  - Se elevó a `z-index: 3000` los menús emergentes y hojas inferiores de YouTube (`tp-yt-iron-dropdown`, `ytd-menu-popup-renderer`, `ytm-bottom-sheet-renderer`, `.ytm-bottom-sheet-container`, `yt-sheet-view-model`) y se bajó `#nova-yt-bottom-bar` a `z-index: 500`, garantizando que el menú de **Calidad / Descripción** de Shorts nunca quede tapado.
+- **Descarga directa y Fullscreen respetuoso**:
+  - `decidePolicyFor navigationResponse` nunca captura manifiestos `.m3u8`, `.mpd` o `.vtt` como descarga.
+  - `novaEnterFullscreen` intenta primero `requestFullscreen` nativo del contenedor (iOS 15.4+) para conservar controles propios y subtítulos HTML.
 
 ---
 
-## 7. Cambios en descargas
+## 5. AdBlocker reforzado sin romper vídeos ni imágenes
 
-- Protección contra descargas activas duplicadas de la misma URL tanto en `attachWKDownload` como en `startDirectDownload`.
-- Instantánea segura de segmentos antes de fusionar archivos en segundo plano (`SegmentedDownloadEngine.finalizeBatch`).
-- Se mantiene descarga multisegmento (hasta 4 conexiones HTTP `Range` cuando el servidor responde `Accept-Ranges: bytes` / HTTP 206) y pausa/reanudación con persistencia en `Files > En mi iPad > NOVA Browser > Descargas`.
-
----
-
-## 8. Cambios en el AdBlocker
-
-- `FilterListParser.isProtectedVideoDomain` amplía la lista de dominios protegidos con CDNs legítimos de vídeo (`dailymotion.com`, `dmcdn.net`, `cloudflarestream.com`, `videodelivery.net`, `streamable.com`, `wistia.com`, `vidyard.com`) junto a YouTube/Vimeo/JWPlayer/Twitch.
-- `default_blocklist.json` acota reglas agresivas (`adsterra`, `hilltopads`, `onclickalgo`, etc.) a `"load-type": ["third-party"]` y añade `ignore-previous-rules` sobre dichas CDNs multimedia.
+- `ad_domains.txt` ampliado de 78 a **~106 dominios** (redes popunder, redireccionadores, rastreadores y publicidad de streaming como `popmyads`, `trafficstars`, `clickaine`, `monetag`, `tsyndicate`, `realsrv`, `magsrv`, `amazon-adsystem`, etc.).
+- `default_blocklist.json` añade:
+  - Bloqueo nativo para nuevas redes popunder/tracker y `/youtubei/v1/log_event`.
+  - Ocultación CSS limpia de patrocinados en Amazon (`[data-component-type="sp-sponsored-result"]`, `.AdHolder`, `[id^="ape_"]`) sin tocar imágenes de productos.
+  - Reglas `ignore-previous-rules` y `FilterListParser.isProtectedVideoDomain` ampliadas con `jwpsrv.com`, `jwplatform.com`, `jwplayer.com`, `voe.sx`, `mp4upload.com`, `akamaized.net`, `b-cdn.net` y `bunnycdn.com` para no bloquear reproductores ni fragmentos de vídeo.
 
 ---
 
-## 9. Traductor de páginas web
+## 6. Traductor completo (Amazon, botones y diálogos)
 
-- **Dependencia externa**: la traducción web realiza peticiones HTTPS al endpoint público `https://translate.googleapis.com/translate_a/single` (`PageTranslatorService.swift`). No depende de claves privadas ni APIs de IA embebidas, pero **requiere conexión a Internet** y está sujeto a disponibilidad o límites de tasa (HTTP 429) de dicho endpoint público de Google Translate.
-- Se corrigió `__novaCollectTranslatableNodes(forceRefresh)` para re-escanear texto visible tras cambios de ruta en sitios SPA y comprobar `node.isConnected`.
-- Se añadió submenú completo de idiomas dentro del botón `⋯` para mantener traducción en cualquier idioma incluso en Split View estrecho.
-
----
-
-## 10. Ajustes de UI / Split View / Ajustes
-
-- El botón PiP (`pip.enter`) sigue disponible en la barra superior incluso en Split View estrecho (`< 500 pt`) cuando hay vídeo en pantalla.
-- En `SettingsView`, "Administrar contraseñas" ahora usa `NavigationLink` directo hacia `PasswordsManagerListView`, eliminando la transición diferida con `asyncAfter`.
+- **Escaneo ampliado hasta 1.200 elementos** (`WebViewPool.swift`): antes se cortaba a 260 nodos de texto y dejaba sin traducir gran parte de Amazon, formularios y diálogos. Ahora incluye texto visible (hasta 1.050 nodos) + atributos `input[type=submit/button].value` y `placeholder` (hasta 1.200 elementos totales) con re-escaneo completo (`forceRefresh = true`) al pulsar traducir.
+- **Catálogo integrado Inglés → Español (`PageTranslatorService.swift`)**: ~140+ términos frecuentes de Amazon, botones y ventanas emergentes (*"Add to Cart"*, *"Buy Now"*, *"In Stock"*, *"Free Delivery"*, *"Accept All"*, *"Continue"*, etc.) se traducen al instante sin latencia de red.
+- **Deduplicación y mayor concurrencia**: textos repetidos se traducen una sola vez por lotes (1.800 caracteres / 30 ítems, hasta 4 en paralelo con reintento automático).
 
 ---
 
-## 11. Limitaciones reales que persisten por hardware / iPadOS 15.8.9
+## 7. Limitaciones reales que persisten por hardware / iPadOS 15.8.9
 
-1. **Motor WebKit de iOS 15.8.9**: en iOS/iPadOS todos los navegadores usan el `WKWebView` del sistema. Sitios web que exijan APIs JavaScript/CSS exclusivas de Safari 17/18 o iOS 16+ (por ejemplo ciertos reproductores con codecs/MSE modernos o WebGPU) no pueden habilitarse por software mediante un cambio de User-Agent.
-2. **Picture-in-Picture (PiP)**: depende de que el reproductor utilice `<video>` estándar compatible con `webkitSetPresentationMode('picture-in-picture')` o `requestPictureInPicture()`. Algunos reproductores con DRM/MSE personalizado o canvas pueden bloquear PiP por decisión del sitio.
-3. **YouTube SSAI (anuncios insertados en el flujo)**: el bloqueo por `WKContentRuleList` + CSS + observador en `#movie_player` omite la gran mayoría de anuncios, pero YouTube actualiza sus formatos periódicamente y puede mostrar brevemente un anuncio integrado en el stream antes de que aparezca el selector de omisión.
-4. **2 GB de RAM en iPad Air 2**: si el usuario mantiene muchas pestañas pesadas abiertas en paralelo, `WebViewPool` recicla automáticamente las más antiguas en segundo plano para evitar que iPadOS cierre la app por `jetsam`.
+1. **Error `404 - No encontrado` en servidores como Voe**: proviene del servidor remoto de alojamiento cuando el archivo fue borrado o expiró el enlace; ningún navegador puede reproducir un recurso que responde HTTP 404.
+2. **Error `241403` (JWPlayer "protected content") y motor WebKit iOS 15.8.9**: iOS 15.8.9 impone el motor `WKWebView` del sistema en todos los navegadores (incluido Safari y Chrome iOS). No incluye soporte Widevine DRM ni ciertos códecs/MSE recientes (AV1/EME), por lo que reproductores con DRM estricto o cifrado incompatible pueden devolver `Error Code: 241403` independientemente del navegador usado en ese iPad. En teléfonos Android o iPadOS más recientes, el motor/DRM del sistema sí los decodifica.
+3. **Modo de bajo consumo**: iPadOS no expone ninguna API pública ni privada permitida para desactivar el Modo de bajo consumo del sistema; NOVA compensa declarando actividad de alta prioridad (`ProcessInfo.beginActivity`) mientras hay vídeo o descargas en curso.
+4. **Dependencia del traductor**: además del diccionario local instantáneo inglés→español, la traducción completa de descripciones largas usa el endpoint público `translate.googleapis.com`, sujeto a conexión a Internet y posibles límites de tasa.
 
 ---
 
-## 12. Qué se revisó vs qué requiere Xcode / dispositivo físico para verificación final
+## 8. Qué se revisó vs qué requiere Xcode / dispositivo físico
 
-- **Implementado y revisado estáticamente**:
-  - Auditoría completa de todos los archivos Swift, `.xcodeproj/project.pbxproj`, `Info.plist`, `codemagic.yaml`, `default_blocklist.json`, `ad_domains.txt` y `NOVABrowserTests.swift`.
-  - Validación de sintaxis JavaScript embebida en `WebViewPool.swift` (mediante `node --check`), validación JSON de `default_blocklist.json`, validación XML de `Info.plist` y verificación estática de ausencia de APIs exclusivas de iOS 16+.
-- **No verificable en este entorno Linux (requiere macOS + Xcode / CodeMagic / iPad Air 2 físico con iPadOS 15.8.9)**:
-  - Compilación real con `xcodebuild` / Swift compiler y firma IPA.
-  - Ejecución en vivo de `XCTest` (`NOVABrowserTests`).
-  - Pruebas reales de fluidez en GPU A8X, reproducción YouTube/Shorts, reproductores de anime específicos, Picture-in-Picture multiapp sobre WhatsApp, descargas reales con HTTP `Range` y comportamiento en Split View sobre iPadOS 15.8.9.
+- **Verificado estáticamente en este entorno Linux**:
+  - Revisión de todos los archivos Swift, `project.pbxproj`, `Info.plist`, `codemagic.yaml`, `ad_domains.txt`, `default_blocklist.json` y `NOVABrowserTests.swift`.
+  - Validación de sintaxis JavaScript embebida en `WebViewPool.swift` (`node --check`), validación JSON/XML y comprobación de compatibilidad sin APIs exclusivas de iOS 16+.
+- **Requiere macOS + Xcode / CodeMagic / iPad Air 2 físico (iPadOS 15.8.9)**:
+  - Compilación real con `xcodebuild`, ejecución en vivo de `NOVABrowserTests` y pruebas directas de reproducción en AnimeAV1, YouTube Shorts, Amazon y rotación en hardware A8X.
+

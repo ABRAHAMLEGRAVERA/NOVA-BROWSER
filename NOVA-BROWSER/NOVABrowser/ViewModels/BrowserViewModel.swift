@@ -44,6 +44,7 @@ final class BrowserViewModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var toastDismissWorkItem: DispatchWorkItem?
     private var settingsSaveWorkItem: DispatchWorkItem?
+    private var powerActivityToken: NSObjectProtocol?
 
     init(store: PersistenceStore = PersistenceStore()) {
         self.store = store
@@ -75,6 +76,7 @@ final class BrowserViewModel: ObservableObject {
 
         syncAddressBarToActiveTab()
         observeAdBlocker()
+        observeDownloads()
         adBlocker.prepareInitialRules(
             enabled: loadedSettings.adBlockerEnabled,
             whitelistedDomains: loadedSettings.whitelistedDomains
@@ -137,6 +139,41 @@ final class BrowserViewModel: ObservableObject {
                 )
             }
             .store(in: &cancellables)
+    }
+
+    private func observeDownloads() {
+        downloadManager.$items
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.refreshSystemPowerActivity()
+            }
+            .store(in: &cancellables)
+    }
+
+    func refreshSystemPowerActivity() {
+        let shouldKeepResponsive = activeTab.hasVideoOnPage || downloadManager.activeDownloadsCount > 0
+        if shouldKeepResponsive {
+            if powerActivityToken == nil {
+                powerActivityToken = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiated],
+                    reason: "Active video playback or download in NOVA Browser"
+                )
+            }
+        } else if let token = powerActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            powerActivityToken = nil
+        }
+    }
+
+    func handleAppDidEnterBackground() {
+        persistTabsSnapshot()
+        flushPendingSettings()
+        flushCookiesToDisk(force: true)
+
+        // Preserve loaded video tab + active downloads when returning to NOVA; trim all idle tabs
+        let activeVideoID: UUID? = activeTab.hasVideoOnPage ? activeTabID : nil
+        webViewPool.trimMemoryForBackground(keepingActiveVideoTabID: activeVideoID)
+        refreshSystemPowerActivity()
     }
 
     // MARK: - WebView Runtime
@@ -266,6 +303,7 @@ final class BrowserViewModel: ObservableObject {
         tabs[idx].isTranslating = false
         tabs[idx].pendingCredentialSave = nil
         addressBarText = ""
+        refreshSystemPowerActivity()
         persistTabsSnapshot()
     }
 
@@ -276,7 +314,7 @@ final class BrowserViewModel: ObservableObject {
 
         if let runtime = webViewPool.runtime(for: activeTabID) {
             runtime.webView.customUserAgent = isDesktop
-                ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Safari/605.1.15"
+                ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
                 : nil
             if !activeTab.isStartPage {
                 runtime.webView.reload()
@@ -355,6 +393,9 @@ final class BrowserViewModel: ObservableObject {
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
         tabs[idx].hasVideoOnPage = hasVideo
         tabs[idx].detectedVideoURLString = directURLString
+        if tabID == activeTabID {
+            refreshSystemPowerActivity()
+        }
     }
 
     // MARK: - Password Manager
@@ -432,8 +473,7 @@ final class BrowserViewModel: ObservableObject {
         }
 
         tabs[idx].isTranslating = true
-        let forceRefreshFlag = tabs[idx].isPageTranslated ? "false" : "true"
-        runtime.webView.evaluateJavaScript("window.__novaCollectTranslatableNodes ? window.__novaCollectTranslatableNodes(\(forceRefreshFlag)) : '[]';") { [weak self] result, _ in
+        runtime.webView.evaluateJavaScript("window.__novaCollectTranslatableNodes ? window.__novaCollectTranslatableNodes(true) : '[]';") { [weak self] result, _ in
             Task { @MainActor in
                 guard let self = self else { return }
                 guard let jsonStr = result as? String,
@@ -532,6 +572,7 @@ final class BrowserViewModel: ObservableObject {
         activeTabID = tabID
         isEditingAddressBar = false
         syncAddressBarToActiveTab()
+        refreshSystemPowerActivity()
         persistTabsSnapshot()
     }
 
@@ -554,6 +595,7 @@ final class BrowserViewModel: ObservableObject {
 
         isEditingAddressBar = false
         syncAddressBarToActiveTab()
+        refreshSystemPowerActivity()
         persistTabsSnapshot()
     }
 
@@ -686,6 +728,9 @@ final class BrowserViewModel: ObservableObject {
         tabs[idx].isTranslating = false
         tabs[idx].pendingCredentialSave = nil
         tabs[idx].isLoading = true
+        if tabID == activeTabID {
+            refreshSystemPowerActivity()
+        }
     }
 
     func handleDidFinishNavigation(tabID: UUID, url: URL?, title: String?) {

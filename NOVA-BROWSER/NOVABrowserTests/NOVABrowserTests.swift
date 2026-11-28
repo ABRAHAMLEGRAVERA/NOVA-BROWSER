@@ -48,6 +48,10 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertTrue(FilterListParser.isProtectedVideoDomain("cdn.cloudflarestream.com"))
         XCTAssertTrue(FilterListParser.isProtectedVideoDomain("dailymotion.com"))
         XCTAssertTrue(FilterListParser.isProtectedVideoDomain("jwpcdn.com"))
+        XCTAssertTrue(FilterListParser.isProtectedVideoDomain("edge.jwpsrv.com"))
+        XCTAssertTrue(FilterListParser.isProtectedVideoDomain("voe.sx"))
+        XCTAssertTrue(FilterListParser.isProtectedVideoDomain("mp4upload.com"))
+        XCTAssertTrue(FilterListParser.isProtectedVideoDomain("vz-123.b-cdn.net"))
     }
 
     func testWhitelistAppendsIgnorePreviousRulesAtEnd() throws {
@@ -122,17 +126,22 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertEqual(cred.username, "abraham")
     }
 
-    func testPageTranslatorBatchingAndTaggedParsing() {
+    func testPageTranslatorBatchingTaggedParsingAndLocalCatalog() {
         let nodes = [
             TranslationTextNode(id: 0, text: "Welcome to NOVA"),
             TranslationTextNode(id: 1, text: "Fast browsing for iPad")
         ]
-        let batches = PageTranslatorService.makeBatches(from: nodes, maxCharsPerBatch: 1400, maxItemsPerBatch: 20)
+        let batches = PageTranslatorService.makeBatches(from: nodes, maxCharsPerBatch: 1800, maxItemsPerBatch: 30)
         XCTAssertEqual(batches.count, 1)
 
         let simulatedResponse = "[NVX_0] Bienvenido a NOVA\n[ NVX_1 ] Navegación rápida para iPad"
         let parsed = PageTranslatorService.parseTaggedTranslations(simulatedResponse, expectedIDs: [0, 1])
         XCTAssertEqual(parsed[0], "Bienvenido a NOVA")
         XCTAssertEqual(parsed[1], "Navegación rápida para iPad")
+
+        XCTAssertEqual(PageTranslatorService.lookupLocalCatalog("Add to Cart", targetLanguageCode: "es"), "Agregar al carrito")
+        XCTAssertEqual(PageTranslatorService.lookupLocalCatalog("  Buy Now ", targetLanguageCode: "es"), "Comprar ahora")
+        XCTAssertEqual(PageTranslatorService.lookupLocalCatalog("Accept All", targetLanguageCode: "es"), "Aceptar todo")
+        XCTAssertNil(PageTranslatorService.lookupLocalCatalog("Add to Cart", targetLanguageCode: "en"))
     }
 }

@@ -186,26 +186,45 @@ struct TopToolbarView: View {
                     downloadsButton
                 }
 
-                // Tab switcher counter
+                // Chrome-style tab switcher counter [ N ]
                 Button {
                     viewModel.showTabSwitcher = true
                 } label: {
+                    let badgeColor = viewModel.activeTab.isIncognito
+                        ? palette.incognitoAccent
+                        : palette.primaryText.opacity(0.85)
+
                     ZStack {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(palette.primaryText.opacity(0.78), lineWidth: 1.4)
-                            .frame(width: 20, height: 20)
+                            .stroke(badgeColor, lineWidth: 1.6)
+                            .frame(width: 22, height: 22)
 
-                        Text("\(viewModel.tabs.count)")
-                            .font(.system(size: 11, weight: .bold, design: .rounded))
-                            .foregroundColor(palette.primaryText)
+                        Text(viewModel.tabs.count > 99 ? "99+" : "\(viewModel.tabs.count)")
+                            .font(.system(size: viewModel.tabs.count > 9 ? 10 : 11.5, weight: .bold, design: .rounded))
+                            .foregroundColor(badgeColor)
                     }
-                    .frame(width: 32, height: 34)
+                    .frame(width: 34, height: 34)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Mostrar pestañas (\(viewModel.tabs.count))")
+                .accessibilityLabel("Mostrar todas las pestañas (\(viewModel.tabs.count))")
 
-                // Safari-style overflow Menu (Passwords, Translate, Share, Desktop mode, Settings)
+                // Safari-style overflow Menu (Tabs, Passwords, Translate, Share, Desktop mode, Settings)
                 Menu {
+                    Button {
+                        viewModel.createNewTab(isIncognito: false)
+                    } label: {
+                        Label("Nueva pestaña", systemImage: "plus.square")
+                    }
+
+                    Button {
+                        viewModel.createNewTab(isIncognito: true)
+                    } label: {
+                        Label("Nueva pestaña privada", systemImage: "eye.slash")
+                    }
+
+                    Divider()
+
                     if !viewModel.activeTab.isStartPage {
                         Button {
                             viewModel.toggleBookmarkForActiveTab()

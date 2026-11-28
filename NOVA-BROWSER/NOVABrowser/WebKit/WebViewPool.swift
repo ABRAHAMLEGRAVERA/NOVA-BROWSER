@@ -107,8 +107,9 @@ final class WebViewPool {
             config.processPool = sharedNormalProcessPool
         }
 
-        // Canonical iPad Safari identifier keeps modern video players & sites in full Safari WebKit compatibility mode
-        config.applicationNameForUserAgent = "Version/15.6 Mobile/15E148 Safari/604.1"
+        // Chrome-iPad WebKit UA satisfies Chrome/Firefox browser checks on anime/video sites while preserving
+        // tablet/desktop YouTube layout (no Mobile/ phone token) and Apple WebKit compatibility.
+        config.applicationNameForUserAgent = "Version/17.4 CriOS/131.0.6778.103 Safari/605.1.15"
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
         config.allowsAirPlayForMediaPlayback = true
@@ -129,7 +130,7 @@ final class WebViewPool {
         userContent.add(weakHandler, name: "novaTracker")
         userContent.add(weakHandler, name: "novaVideo")
         userContent.add(weakHandler, name: "novaPageEvent")
-        userContent.addUserScript(Self.makeVideoAndFullscreenEarlyScript(videoPerformanceMode: videoPerformanceMode))
+        userContent.addUserScript(Self.makeVideoAndFullscreenEarlyScript())
         userContent.addUserScript(Self.makeShieldAndVideoEndScript(
             forceDarkWebPages: forceDarkWebPages,
             videoPerformanceMode: videoPerformanceMode
@@ -142,11 +143,11 @@ final class WebViewPool {
 
         let webView = WKWebView(frame: .zero, configuration: config)
         if tab.isDesktopMode {
-            webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Safari/605.1.15"
+            webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
         }
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsLinkPreview = true
-        webView.scrollView.contentInsetAdjustmentBehavior = .automatic
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
         // Opaque rendering eliminates full-screen alpha-blending overhead on iPad Air 2 A8X GPU
         webView.isOpaque = true
         webView.backgroundColor = .systemBackground
@@ -242,8 +243,11 @@ final class WebViewPool {
         }
     }
 
-    private static func makeVideoAndFullscreenEarlyScript(videoPerformanceMode: Bool) -> WKUserScript {
-        let perfFlag = videoPerformanceMode ? "true" : "false"
+    func trimMemoryForBackground(keepingActiveVideoTabID activeVideoTabID: UUID?) {
+        evictBackgroundWebViews(keepingActiveID: activeVideoTabID)
+    }
+
+    private static func makeVideoAndFullscreenEarlyScript() -> WKUserScript {
         let js = """
         (function() {
             if (window.__novaVideoEarly) return;
@@ -379,20 +383,13 @@ final class WebViewPool {
                 return false;
             };
 
-            if (\(perfFlag)) {
-                var resizeTimer = null;
-                function snapLayoutOnRotate() {
-                    var docEl = document.documentElement;
-                    if (!docEl) return;
-                    docEl.classList.add('__nova-resizing');
-                    clearTimeout(resizeTimer);
-                    resizeTimer = setTimeout(function() {
-                        docEl.classList.remove('__nova-resizing');
-                    }, 200);
-                }
-                window.addEventListener('orientationchange', snapLayoutOnRotate, { passive: true });
-                window.addEventListener('resize', snapLayoutOnRotate, { passive: true });
-            }
+            window.addEventListener('orientationchange', function() {
+                setTimeout(function() {
+                    try {
+                        window.dispatchEvent(new Event('resize'));
+                    } catch (e) {}
+                }, 90);
+            }, { passive: true });
         })();
         """
         return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false)
@@ -408,6 +405,19 @@ final class WebViewPool {
         (function() {
             if (window.__novaShieldInjected) return;
             window.__novaShieldInjected = true;
+
+            var isTopFrame = (window.top === window.self);
+            // Skip tracking/widget iframes on heavy sites (Amazon, etc.) so page & image loading never slows down
+            if (!isTopFrame && !document.querySelector('video')) {
+                document.addEventListener('loadedmetadata', function() {
+                    try {
+                        if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.novaVideo) {
+                            window.webkit.messageHandlers.novaVideo.postMessage({ hasVideo: true, directURL: null });
+                        }
+                    } catch (e) {}
+                }, { capture: true, once: true });
+                return;
+            }
 
             function postTracker(count) {
                 try {
@@ -445,24 +455,16 @@ final class WebViewPool {
                 } catch (e) {}
             }
 
-            // NOTE: Never apply transform: translateZ(0) to <video>; on iPad Air 2 (A8X, 2 GB RAM)
-            // forcing extra compositor layers on preloaded Shorts causes video frame stall while audio starts.
-            if (\(perfFlag)) {
+            // Keep YouTube lightweight without interfering with responsive layout transitions
+            if (\(perfFlag) && (location.hostname || '').toLowerCase().indexOf('youtube.com') !== -1) {
                 var style = document.createElement('style');
                 style.id = 'nova-perf-css';
                 style.textContent = [
-                    'html, body { scroll-behavior: auto !important; }',
-                    'html.__nova-resizing *, html.__nova-resizing *::before, html.__nova-resizing *::after {',
-                    '  transition: none !important; animation: none !important;',
-                    '}',
                     '#cinematics, #cinematics-container, ytd-watch-flexy #cinematics, #ambient-container, .ytp-ce-element, ytd-moving-thumbnail-renderer {',
                     '  display: none !important;',
                     '}',
                     'ytd-app, ytm-app, #masthead-container, tp-yt-app-drawer, .mobile-topbar-header {',
                     '  backdrop-filter: none !important; -webkit-backdrop-filter: none !important;',
-                    '}',
-                    'ytd-rich-item-renderer, ytm-rich-item-renderer, ytm-video-with-context-renderer, ytd-compact-video-renderer {',
-                    '  transition: none !important; box-shadow: none !important;',
                     '}'
                 ].join('\\n');
                 (document.head || document.documentElement).appendChild(style);
@@ -588,16 +590,16 @@ final class WebViewPool {
                         'html[data-nova-yt-mode="shorts"] ytd-page-manager, html[data-nova-yt-mode="shorts"] #page-manager {',
                         '  margin-top: 0 !important; padding-top: 0 !important; padding-bottom: 48px !important;',
                         '}',
-                        // Keep Shorts action buttons (3-dots quality/description), comments panel header and X close button visible above everything
-                        'ytd-engagement-panel-section-list-renderer, ytm-engagement-panel-section-list-renderer, ytd-popup-container, tp-yt-paper-dialog {',
-                        '  z-index: 2500 !important;',
+                        // Keep Shorts action buttons (3-dots quality/description), menus, bottom sheets, comments header and X close button visible above everything
+                        'ytd-engagement-panel-section-list-renderer, ytm-engagement-panel-section-list-renderer, ytd-popup-container, tp-yt-paper-dialog, tp-yt-iron-dropdown, ytd-menu-popup-renderer, ytm-bottom-sheet-renderer, .ytm-bottom-sheet-container, yt-sheet-view-model, .ytSheetViewModelHost {',
+                        '  z-index: 3000 !important;',
                         '}',
                         'ytd-engagement-panel-title-header-renderer, ytd-engagement-panel-title-header-renderer #header, ytd-engagement-panel-title-header-renderer #visibility-button, ytm-engagement-panel-title-header-renderer {',
                         '  display: flex !important; visibility: visible !important; opacity: 1 !important;',
                         '}',
-                        // Bottom app-like navigation bar (z-index below YouTube comments/menus popups)
+                        // Bottom app-like navigation bar (strictly below YouTube menus/sheets/popups)
                         '#nova-yt-bottom-bar {',
-                        '  position: fixed; left: 0; right: 0; bottom: 0; z-index: 999;',
+                        '  position: fixed; left: 0; right: 0; bottom: 0; z-index: 500;',
                         '  height: calc(48px + env(safe-area-inset-bottom));',
                         '  padding-bottom: env(safe-area-inset-bottom);',
                         '  display: flex; align-items: center; justify-content: space-around;',
@@ -948,7 +950,7 @@ final class WebViewPool {
                 return filled;
             };
 
-            // Web Page Translator DOM Engine
+            // Web Page Translator DOM Engine (supports text nodes + input buttons/placeholders + dialogs up to 1200 entries)
             window.__novaCollectTranslatableNodes = function(forceRefresh) {
                 try {
                     if (!document.body) return '[]';
@@ -968,19 +970,54 @@ final class WebViewPool {
                             if (parent.closest && parent.closest('.notranslate, [contenteditable="true"], #nova-yt-bottom-bar, svg')) continue;
                             var raw = node.nodeValue || '';
                             var trimmed = raw.trim();
-                            if (trimmed.length < 2 || trimmed.length > 750) continue;
+                            if (trimmed.length < 2 || trimmed.length > 900) continue;
                             if (!/[a-zA-Z\\u00C0-\\u024F\\u0400-\\u04FF\\u4E00-\\u9FFF\\u3040-\\u30FF\\uAC00-\\uD7AF]/.test(trimmed)) continue;
                             var leadingMatch = raw.match(/^\\s*/);
                             var trailingMatch = raw.match(/\\s*$/);
                             entries.push({
                                 id: entries.length,
+                                kind: 'text',
                                 node: node,
                                 original: raw,
                                 trimmed: trimmed,
                                 leading: leadingMatch ? leadingMatch[0] : '',
                                 trailing: trailingMatch ? trailingMatch[0] : ''
                             });
-                            if (entries.length >= 260) break;
+                            if (entries.length >= 1050) break;
+                        }
+
+                        var controls = document.querySelectorAll('input[type="submit"][value], input[type="button"][value], input[placeholder], textarea[placeholder]');
+                        for (var k = 0; k < controls.length && entries.length < 1200; k++) {
+                            var ctrl = controls[k];
+                            if (ctrl.closest && ctrl.closest('.notranslate, #nova-yt-bottom-bar')) continue;
+                            if ((ctrl.type === 'submit' || ctrl.type === 'button') && ctrl.value) {
+                                var vTrim = ctrl.value.trim();
+                                if (vTrim.length >= 2 && vTrim.length <= 200 && /[a-zA-Z\\u00C0-\\u024F]/.test(vTrim)) {
+                                    entries.push({
+                                        id: entries.length,
+                                        kind: 'value',
+                                        node: ctrl,
+                                        original: ctrl.value,
+                                        trimmed: vTrim,
+                                        leading: '',
+                                        trailing: ''
+                                    });
+                                }
+                            }
+                            if (ctrl.placeholder && entries.length < 1200) {
+                                var pTrim = ctrl.placeholder.trim();
+                                if (pTrim.length >= 2 && pTrim.length <= 200 && /[a-zA-Z\\u00C0-\\u024F]/.test(pTrim)) {
+                                    entries.push({
+                                        id: entries.length,
+                                        kind: 'placeholder',
+                                        node: ctrl,
+                                        original: ctrl.placeholder,
+                                        trimmed: pTrim,
+                                        leading: '',
+                                        trailing: ''
+                                    });
+                                }
+                            }
                         }
                         window.__novaTransEntries = entries;
                     }
@@ -1003,7 +1040,14 @@ final class WebViewPool {
                         var entry = window.__novaTransEntries[i];
                         var translated = translationsMap[String(entry.id)] || translationsMap[entry.id];
                         if (typeof translated === 'string' && translated.length > 0 && entry.node) {
-                            entry.node.nodeValue = entry.leading + translated + entry.trailing;
+                            var nextVal = entry.leading + translated + entry.trailing;
+                            if (entry.kind === 'value') {
+                                entry.node.value = nextVal;
+                            } else if (entry.kind === 'placeholder') {
+                                entry.node.placeholder = nextVal;
+                            } else {
+                                entry.node.nodeValue = nextVal;
+                            }
                             applied++;
                         }
                     }
@@ -1019,7 +1063,13 @@ final class WebViewPool {
                     for (var i = 0; i < window.__novaTransEntries.length; i++) {
                         var entry = window.__novaTransEntries[i];
                         if (entry.node) {
-                            entry.node.nodeValue = entry.original;
+                            if (entry.kind === 'value') {
+                                entry.node.value = entry.original;
+                            } else if (entry.kind === 'placeholder') {
+                                entry.node.placeholder = entry.original;
+                            } else {
+                                entry.node.nodeValue = entry.original;
+                            }
                         }
                     }
                     return true;

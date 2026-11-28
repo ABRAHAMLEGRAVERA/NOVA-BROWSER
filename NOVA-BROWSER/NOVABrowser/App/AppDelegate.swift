@@ -6,10 +6,10 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
-        // Healthy HTTP cache limits tuned for iPad Air 2 (2 GB RAM): keeps assets cached on disk without RAM bloat
+        // Generous HTTP cache for fast image loading (Amazon, etc.) and smooth video seek buffering
         URLCache.shared = URLCache(
-            memoryCapacity: 16 * 1024 * 1024,
-            diskCapacity: 96 * 1024 * 1024,
+            memoryCapacity: 48 * 1024 * 1024,
+            diskCapacity: 256 * 1024 * 1024,
             diskPath: "nova_url_cache"
         )
 

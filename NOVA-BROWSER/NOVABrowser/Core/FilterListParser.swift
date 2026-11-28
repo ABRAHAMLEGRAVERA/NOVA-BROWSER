@@ -196,9 +196,11 @@ enum FilterListParser {
     static func isProtectedVideoDomain(_ domain: String) -> Bool {
         let protected = [
             "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com",
-            "ggpht.com", "vimeo.com", "vimeocdn.com", "jwpcdn.com", "twitch.tv",
-            "dailymotion.com", "dmcdn.net", "cloudflarestream.com", "videodelivery.net",
-            "streamable.com", "wistia.com", "vidyard.com"
+            "ggpht.com", "vimeo.com", "vimeocdn.com", "jwpcdn.com", "jwpsrv.com",
+            "jwplatform.com", "jwplayer.com", "twitch.tv", "dailymotion.com",
+            "dmcdn.net", "cloudflarestream.com", "videodelivery.net", "streamable.com",
+            "wistia.com", "vidyard.com", "voe.sx", "mp4upload.com",
+            "akamaized.net", "b-cdn.net", "bunnycdn.com"
         ]
         return protected.contains { domain == $0 || domain.hasSuffix(".\($0)") }
     }
