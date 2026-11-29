@@ -144,58 +144,12 @@ enum FilterListParser {
         )
     }
 
-    static func buildFinalEncodedJSON(
-        baseRules: [ContentBlockerRule],
-        extraRules: [ContentBlockerRule],
-        whitelistedDomains: [String]
-    ) throws -> (data: Data, ruleCount: Int) {
-        var combined: [ContentBlockerRule] = []
-        combined.reserveCapacity(min(baseRules.count + extraRules.count + 4, maxCompiledRulesForLegacyiPad))
-
-        // Separate ignore-previous-rules safeguards from baseRules so safeguards always remain near the end.
-        let baseBlocking = baseRules.filter { $0.action.type != "ignore-previous-rules" }
-        let baseSafeguards = baseRules.filter { $0.action.type == "ignore-previous-rules" }
-
-        let essentialSafeguards = essentialServiceSafeguards()
-        let extraLimit = max(0, maxCompiledRulesForLegacyiPad - baseBlocking.count - baseSafeguards.count - essentialSafeguards.count - 2)
-        combined.append(contentsOf: baseBlocking)
-        combined.append(contentsOf: extraRules.prefix(extraLimit))
-        combined.append(contentsOf: baseSafeguards)
-        // Always last (before the user's per-site exceptions): no downloaded filter list may ever block sign-in,
-        // Google Drive/Docs or their static assets.
-        combined.append(contentsOf: essentialSafeguards)
-
-        let normalizedWhitelist = whitelistedDomains
-            .map { URLResolver.normalizeDomainString($0) }
-            .filter { !$0.isEmpty && isValidASCIIHostname($0) }
-
-        if !normalizedWhitelist.isEmpty {
-            let domainPatterns = normalizedWhitelist.map { "*\($0)" }
-            let whitelistRule = ContentBlockerRule(
-                trigger: ContentBlockerRule.Trigger(
-                    urlFilter: ".*",
-                    urlFilterIsCaseSensitive: nil,
-                    loadType: nil,
-                    resourceType: nil,
-                    ifDomain: domainPatterns,
-                    unlessDomain: nil
-                ),
-                action: ContentBlockerRule.Action(type: "ignore-previous-rules", selector: nil)
-            )
-            combined.append(whitelistRule)
-        }
-
-        let encoder = JSONEncoder()
-        let data = try encoder.encode(combined)
-        return (data, combined.count)
-    }
-
-    /// `ignore-previous-rules` for identity providers and Google Drive/Docs. One rule per host on purpose:
-    /// no regex alternation, so the rule list always compiles on WebKit 15.
     static func essentialServiceSafeguards() -> [ContentBlockerRule] {
+        // One rule per host without regex alternation (|), preserving WebKit WKContentRuleListStore compatibility.
         let patterns: [String] = [
             "^https?://accounts\\.google\\.com/",
             "^https?://accounts\\.youtube\\.com/",
+            "^https?://myaccount\\.google\\.com/",
             "^https?://drive\\.google\\.com/",
             "^https?://docs\\.google\\.com/",
             "^https?://apis\\.google\\.com/",
@@ -221,6 +175,50 @@ enum FilterListParser {
                 action: ContentBlockerRule.Action(type: "ignore-previous-rules", selector: nil)
             )
         }
+    }
+
+    static func buildFinalEncodedJSON(
+        baseRules: [ContentBlockerRule],
+        extraRules: [ContentBlockerRule],
+        whitelistedDomains: [String]
+    ) throws -> (data: Data, ruleCount: Int) {
+        var combined: [ContentBlockerRule] = []
+        let essentialSafeguards = essentialServiceSafeguards()
+
+        // Separate ignore-previous-rules safeguards from baseRules so safeguards always remain near the end.
+        let baseBlocking = baseRules.filter { $0.action.type != "ignore-previous-rules" }
+        let baseSafeguards = baseRules.filter { $0.action.type == "ignore-previous-rules" }
+
+        let extraLimit = max(0, maxCompiledRulesForLegacyiPad - baseBlocking.count - baseSafeguards.count - essentialSafeguards.count - 2)
+        combined.reserveCapacity(min(baseRules.count + extraRules.count + essentialSafeguards.count + 2, maxCompiledRulesForLegacyiPad))
+        combined.append(contentsOf: baseBlocking)
+        combined.append(contentsOf: extraRules.prefix(extraLimit))
+        combined.append(contentsOf: baseSafeguards)
+        combined.append(contentsOf: essentialSafeguards)
+
+        let normalizedWhitelist = whitelistedDomains
+            .map { URLResolver.normalizeDomainString($0) }
+            .filter { !$0.isEmpty && isValidASCIIHostname($0) }
+
+        if !normalizedWhitelist.isEmpty {
+            let domainPatterns = normalizedWhitelist.map { "*\($0)" }
+            let whitelistRule = ContentBlockerRule(
+                trigger: ContentBlockerRule.Trigger(
+                    urlFilter: ".*",
+                    urlFilterIsCaseSensitive: nil,
+                    loadType: nil,
+                    resourceType: nil,
+                    ifDomain: domainPatterns,
+                    unlessDomain: nil
+                ),
+                action: ContentBlockerRule.Action(type: "ignore-previous-rules", selector: nil)
+            )
+            combined.append(whitelistRule)
+        }
+
+        let encoder = JSONEncoder()
+        let data = try encoder.encode(combined)
+        return (data, combined.count)
     }
 
     static func isValidASCIIHostname(_ host: String) -> Bool {

@@ -8,16 +8,18 @@ struct TopToolbarView: View {
     @FocusState.Binding var isAddressFocused: Bool
 
     private var isNarrowSplit: Bool { viewportWidth < 500 }
-    private var isMediumSplit: Bool { viewportWidth < 720 }
+    private var isMediumSplit: Bool { viewportWidth < 740 }
+    private var buttonHitWidth: CGFloat { isNarrowSplit ? 34 : NovaMetrics.minTouchTarget }
 
     var body: some View {
-        HStack(spacing: isNarrowSplit ? 4 : 8) {
+        HStack(spacing: isNarrowSplit ? 2 : 6) {
             // Left Safari-style navigation cluster
-            HStack(spacing: isNarrowSplit ? 0 : 2) {
+            HStack(spacing: 0) {
                 ToolbarIconButton(
                     systemName: "chevron.left",
                     accessibilityLabel: "Atrás",
-                    isEnabled: viewModel.activeTab.canGoBack || !viewModel.activeTab.isStartPage,
+                    isEnabled: viewModel.activeTab.canGoBack,
+                    width: buttonHitWidth,
                     palette: palette
                 ) {
                     viewModel.goBack()
@@ -28,6 +30,7 @@ struct TopToolbarView: View {
                     systemName: "chevron.right",
                     accessibilityLabel: "Adelante",
                     isEnabled: viewModel.activeTab.canGoForward,
+                    width: buttonHitWidth,
                     palette: palette
                 ) {
                     viewModel.goForward()
@@ -35,10 +38,23 @@ struct TopToolbarView: View {
                 .keyboardShortcut("]", modifiers: .command)
 
                 if !isNarrowSplit {
+                    if !viewModel.activeTab.isStartPage {
+                        ToolbarIconButton(
+                            systemName: "house",
+                            accessibilityLabel: "Ir al inicio",
+                            isEnabled: true,
+                            width: buttonHitWidth,
+                            palette: palette
+                        ) {
+                            viewModel.goHome()
+                        }
+                    }
+
                     ToolbarIconButton(
                         systemName: "book",
                         accessibilityLabel: "Favoritos e historial",
                         isEnabled: true,
+                        width: buttonHitWidth,
                         palette: palette
                     ) {
                         viewModel.libraryInitialTab = .bookmarks
@@ -48,7 +64,7 @@ struct TopToolbarView: View {
             }
 
             // Center Safari-style pill address & search bar
-            HStack(spacing: 7) {
+            HStack(spacing: 6) {
                 Button {
                     viewModel.showAdBlockPopover.toggle()
                 } label: {
@@ -63,10 +79,12 @@ struct TopToolbarView: View {
                                 .foregroundColor(shieldColor)
                         }
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
                     .background(shieldColor.opacity(0.12))
                     .clipShape(Capsule())
+                    .frame(minHeight: 30)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Estado del bloqueador de anuncios")
@@ -79,9 +97,32 @@ struct TopToolbarView: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(palette.incognitoAccent)
                 } else if let url = viewModel.activeTab.currentURL, !isAddressFocused {
-                    Image(systemName: url.scheme == "https" ? "lock.fill" : "exclamationmark.triangle")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(url.scheme == "https" ? palette.secondaryText : palette.shieldPaused)
+                    Button {
+                        viewModel.showSiteInfoPopover.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: url.scheme == "https" ? "lock.fill" : "exclamationmark.triangle.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(url.scheme == "https" ? palette.shieldActive : palette.shieldPaused)
+
+                            if url.scheme != "https" && !isNarrowSplit {
+                                Text("No seguro")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(palette.shieldPaused)
+                            }
+                        }
+                        .padding(.horizontal, url.scheme != "https" ? 6 : 3)
+                        .padding(.vertical, 3)
+                        .background(url.scheme != "https" ? palette.shieldPaused.opacity(0.14) : Color.clear)
+                        .clipShape(Capsule())
+                        .frame(minHeight: 28)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Información de seguridad del sitio")
+                    .popover(isPresented: $viewModel.showSiteInfoPopover) {
+                        SiteInfoPopoverView(viewModel: viewModel, palette: palette)
+                    }
                 }
 
                 TextField(
@@ -111,8 +152,10 @@ struct TopToolbarView: View {
                         viewModel.addressBarText = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 14))
+                            .font(.system(size: 15))
                             .foregroundColor(palette.secondaryText)
+                            .frame(width: 30, height: 30)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Borrar texto")
@@ -123,7 +166,8 @@ struct TopToolbarView: View {
                         Image(systemName: viewModel.activeTab.isLoading ? "xmark" : "arrow.clockwise")
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(palette.secondaryText)
-                            .frame(width: 24, height: 24)
+                            .frame(width: 30, height: 30)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .keyboardShortcut("r", modifiers: .command)
@@ -131,8 +175,8 @@ struct TopToolbarView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 36)
-            .frame(maxWidth: 540)
+            .frame(height: NovaMetrics.addressBarHeight)
+            .frame(maxWidth: 560)
             .background(palette.addressBarBackground)
             .overlay(
                 Capsule()
@@ -142,13 +186,14 @@ struct TopToolbarView: View {
             .frame(maxWidth: .infinity)
 
             // Right utility controls
-            HStack(spacing: isNarrowSplit ? 0 : 2) {
+            HStack(spacing: 0) {
                 if !viewModel.activeTab.isStartPage && viewModel.activeTab.hasVideoOnPage {
                     ToolbarIconButton(
                         systemName: "pip.enter",
                         accessibilityLabel: "Ventana flotante (Picture in Picture)",
                         isEnabled: true,
                         tintOverride: palette.accent,
+                        width: buttonHitWidth,
                         palette: palette
                     ) {
                         viewModel.triggerPictureInPicture()
@@ -159,6 +204,7 @@ struct TopToolbarView: View {
                             systemName: "arrow.up.left.and.arrow.down.right",
                             accessibilityLabel: "Vídeo en pantalla completa",
                             isEnabled: true,
+                            width: buttonHitWidth,
                             palette: palette
                         ) {
                             viewModel.triggerNativeVideoFullscreen()
@@ -176,6 +222,7 @@ struct TopToolbarView: View {
                         accessibilityLabel: "Forzar modo oscuro en páginas web",
                         isEnabled: true,
                         tintOverride: viewModel.settings.forceDarkWebPages ? palette.accent : nil,
+                        width: buttonHitWidth,
                         palette: palette
                     ) {
                         viewModel.toggleForceDarkWebPages()
@@ -203,13 +250,13 @@ struct TopToolbarView: View {
                             .font(.system(size: viewModel.tabs.count > 9 ? 10 : 11.5, weight: .bold, design: .rounded))
                             .foregroundColor(badgeColor)
                     }
-                    .frame(width: 34, height: 34)
+                    .frame(width: buttonHitWidth, height: NovaMetrics.minTouchTarget)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Mostrar todas las pestañas (\(viewModel.tabs.count))")
 
-                // Safari-style overflow Menu (Tabs, Passwords, Translate, Share, Desktop mode, Settings)
+                // Safari-style overflow Menu
                 Menu {
                     Button {
                         viewModel.createNewTab(isIncognito: false)
@@ -221,6 +268,14 @@ struct TopToolbarView: View {
                         viewModel.createNewTab(isIncognito: true)
                     } label: {
                         Label("Nueva pestaña privada", systemImage: "eye.slash")
+                    }
+
+                    if !viewModel.recentlyClosedTabs.isEmpty {
+                        Button {
+                            viewModel.reopenLastClosedTab()
+                        } label: {
+                            Label("Reabrir última pestaña", systemImage: "arrow.uturn.backward.circle")
+                        }
                     }
 
                     Divider()
@@ -246,7 +301,7 @@ struct TopToolbarView: View {
                         Menu {
                             ForEach(TranslationLanguage.allCases) { lang in
                                 Button {
-                                    viewModel.translateActivePage(to: lang)
+                                    viewModel.requestTranslateActivePage(to: lang)
                                 } label: {
                                     if viewModel.activeTab.translatedLanguageName == lang.displayName {
                                         Label("Traducido a \(lang.displayName)", systemImage: "checkmark")
@@ -256,10 +311,7 @@ struct TopToolbarView: View {
                                 }
                             }
                         } label: {
-                            Label(
-                                "Traducir página",
-                                systemImage: "character.bubble"
-                            )
+                            Label("Traducir página", systemImage: "character.bubble")
                         }
 
                         if !viewModel.matchingCredentialsForActiveTab.isEmpty {
@@ -288,6 +340,12 @@ struct TopToolbarView: View {
                             } label: {
                                 Label("Compartir página", systemImage: "square.and.arrow.up")
                             }
+                        }
+
+                        Button {
+                            viewModel.copyPageDiagnostics()
+                        } label: {
+                            Label("Copiar diagnóstico de página", systemImage: "doc.on.clipboard")
                         }
 
                         Button {
@@ -327,12 +385,6 @@ struct TopToolbarView: View {
                         Label("Descargas", systemImage: "arrow.down.circle")
                     }
 
-                    Button {
-                        viewModel.copyPageDiagnostics()
-                    } label: {
-                        Label("Copiar diagnóstico de página", systemImage: "stethoscope")
-                    }
-
                     Divider()
 
                     Button {
@@ -344,13 +396,14 @@ struct TopToolbarView: View {
                     Image(systemName: "ellipsis.circle")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundColor(palette.primaryText.opacity(0.88))
-                        .frame(width: 32, height: 34)
+                        .frame(width: buttonHitWidth, height: NovaMetrics.minTouchTarget)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("Más opciones")
             }
         }
         .padding(.horizontal, isNarrowSplit ? 6 : 12)
-        .frame(height: 50)
+        .frame(height: NovaMetrics.toolbarHeight)
         .background(palette.chromeBackground)
     }
 
@@ -367,7 +420,7 @@ struct TopToolbarView: View {
 
             ForEach(TranslationLanguage.allCases) { lang in
                 Button {
-                    viewModel.translateActivePage(to: lang)
+                    viewModel.requestTranslateActivePage(to: lang)
                 } label: {
                     if viewModel.activeTab.translatedLanguageName == lang.displayName {
                         Label("Traducido a \(lang.displayName)", systemImage: "checkmark")
@@ -387,7 +440,8 @@ struct TopToolbarView: View {
                         .foregroundColor(viewModel.activeTab.isPageTranslated ? palette.accent : palette.primaryText.opacity(0.88))
                 }
             }
-            .frame(width: 32, height: 34)
+            .frame(width: buttonHitWidth, height: NovaMetrics.minTouchTarget)
+            .contentShape(Rectangle())
         }
         .accessibilityLabel("Traducir página")
     }
@@ -404,7 +458,7 @@ struct TopToolbarView: View {
                             ? palette.accent
                             : palette.primaryText.opacity(0.88)
                     )
-                    .frame(width: 32, height: 34)
+                    .frame(width: buttonHitWidth, height: NovaMetrics.minTouchTarget)
 
                 if downloadManager.activeDownloadsCount > 0 {
                     Text("\(downloadManager.activeDownloadsCount)")
@@ -414,9 +468,10 @@ struct TopToolbarView: View {
                         .padding(.vertical, 1)
                         .background(palette.accent)
                         .clipShape(Capsule())
-                        .offset(x: 2, y: 2)
+                        .offset(x: -4, y: 6)
                 }
             }
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Descargas")
@@ -437,11 +492,81 @@ struct TopToolbarView: View {
     }
 }
 
+private struct SiteInfoPopoverView: View {
+    @ObservedObject var viewModel: BrowserViewModel
+    let palette: NovaPalette
+
+    private var isHTTPS: Bool {
+        viewModel.activeTab.currentURL?.scheme?.lowercased() == "https"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                Image(systemName: isHTTPS ? "lock.shield.fill" : "exclamationmark.triangle.fill")
+                    .font(.system(size: 22))
+                    .foregroundColor(isHTTPS ? palette.shieldActive : palette.shieldPaused)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(viewModel.activeTab.currentHost ?? "Sitio actual")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(palette.primaryText)
+                        .lineLimit(1)
+
+                    Text(isHTTPS ? "Conexión cifrada (HTTPS)" : "Conexión HTTP sin cifrado")
+                        .font(.system(size: 12))
+                        .foregroundColor(isHTTPS ? palette.secondaryText : palette.shieldPaused)
+                }
+                Spacer()
+            }
+
+            if !isHTTPS {
+                Text("No introduzcas contraseñas ni datos sensibles en este sitio si no admite HTTPS.")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(palette.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            Button {
+                viewModel.showSiteInfoPopover = false
+                viewModel.toggleDesktopMode()
+            } label: {
+                Label(
+                    viewModel.activeTab.isDesktopMode ? "Cambiar a versión iPad" : "Solicitar versión de escritorio",
+                    systemImage: viewModel.activeTab.isDesktopMode ? "ipad" : "desktopcomputer"
+                )
+                .font(.system(size: 13.5, weight: .medium))
+            }
+
+            Button {
+                viewModel.showSiteInfoPopover = false
+                viewModel.copyPageDiagnostics()
+            } label: {
+                Label("Copiar diagnóstico de página", systemImage: "doc.on.clipboard")
+                    .font(.system(size: 13.5, weight: .medium))
+            }
+
+            Button(role: .destructive) {
+                viewModel.showSiteInfoPopover = false
+                viewModel.clearDataForActiveSite()
+            } label: {
+                Label("Borrar cookies y datos de este sitio", systemImage: "trash")
+                    .font(.system(size: 13.5, weight: .medium))
+            }
+        }
+        .padding(18)
+        .frame(width: 310)
+    }
+}
+
 private struct ToolbarIconButton: View {
     let systemName: String
     let accessibilityLabel: String
     let isEnabled: Bool
     var tintOverride: Color? = nil
+    var width: CGFloat = NovaMetrics.minTouchTarget
     let palette: NovaPalette
     let action: () -> Void
 
@@ -454,7 +579,7 @@ private struct ToolbarIconButton: View {
                         ? (tintOverride ?? palette.primaryText.opacity(0.88))
                         : palette.secondaryText.opacity(0.35)
                 )
-                .frame(width: 32, height: 34)
+                .frame(width: width, height: NovaMetrics.minTouchTarget)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

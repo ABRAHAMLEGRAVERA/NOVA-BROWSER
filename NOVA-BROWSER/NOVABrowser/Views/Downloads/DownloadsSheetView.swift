@@ -51,7 +51,11 @@ struct DownloadsSheetView: View {
 
                         Button("Descargar") {
                             if let url = URLResolver.resolveInput(manualURLString, searchEngine: viewModel.settings.searchEngine) {
-                                downloadManager.startDirectDownload(url: url)
+                                downloadManager.startDirectDownload(
+                                    url: url,
+                                    referer: viewModel.activeTab.urlString,
+                                    incognito: viewModel.activeTab.isIncognito
+                                )
                                 manualURLString = ""
                             }
                         }
@@ -126,13 +130,15 @@ struct DownloadsSheetView: View {
                 Spacer()
 
                 if item.state == .downloading {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 4) {
                         Button {
                             downloadManager.pauseDownload(id: item.id)
                         } label: {
                             Image(systemName: "pause.circle.fill")
-                                .font(.system(size: 20))
+                                .font(.system(size: 22))
                                 .foregroundColor(.orange)
+                                .frame(width: 36, height: NovaMetrics.minTouchTarget)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Pausar descarga")
@@ -141,20 +147,24 @@ struct DownloadsSheetView: View {
                             downloadManager.cancelDownload(id: item.id)
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 20))
+                                .font(.system(size: 22))
                                 .foregroundColor(.secondary)
+                                .frame(width: 36, height: NovaMetrics.minTouchTarget)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Cancelar descarga")
                     }
                 } else if item.canResume {
-                    HStack(spacing: 10) {
+                    HStack(spacing: 4) {
                         Button {
                             downloadManager.resumeDownload(id: item.id)
                         } label: {
                             Image(systemName: "play.circle.fill")
-                                .font(.system(size: 20))
+                                .font(.system(size: 22))
                                 .foregroundColor(.blue)
+                                .frame(width: 36, height: NovaMetrics.minTouchTarget)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Reanudar descarga")
@@ -163,8 +173,10 @@ struct DownloadsSheetView: View {
                             downloadManager.cancelDownload(id: item.id)
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 20))
+                                .font(.system(size: 22))
                                 .foregroundColor(.secondary)
+                                .frame(width: 36, height: NovaMetrics.minTouchTarget)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Cancelar descarga")
@@ -174,8 +186,10 @@ struct DownloadsSheetView: View {
                         sharedFileURL = fileURL
                     } label: {
                         Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 16, weight: .medium))
+                            .font(.system(size: 17, weight: .medium))
                             .foregroundColor(.blue)
+                            .frame(width: NovaMetrics.minTouchTarget, height: NovaMetrics.minTouchTarget)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Guardar o compartir \(item.filename)")

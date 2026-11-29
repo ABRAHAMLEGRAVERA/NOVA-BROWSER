@@ -1,122 +1,181 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// Chrome-style tab overview: a grid of page cards (thumbnail, favicon, title, close button).
-/// Light on purpose for the A8X: no blur/material effects, no continuous animations, bounded thumbnails.
+private enum TabSwitcherSegment: Int, CaseIterable, Identifiable {
+    case normal = 0
+    case incognito = 1
+
+    var id: Int { rawValue }
+}
+
+private struct TabDropDelegate: DropDelegate {
+    let targetTab: BrowserTab
+    @Binding var draggedTabID: UUID?
+    let onReorder: (UUID, UUID) -> Void
+
+    func performDrop(info: DropInfo) -> Bool {
+        guard let sourceID = draggedTabID else { return false }
+        if sourceID != targetTab.id {
+            onReorder(sourceID, targetTab.id)
+        }
+        draggedTabID = nil
+        return true
+    }
+
+    func dropEntered(info: DropInfo) {
+        guard let sourceID = draggedTabID, sourceID != targetTab.id else { return }
+        onReorder(sourceID, targetTab.id)
+    }
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        DropProposal(operation: .move)
+    }
+}
+
 struct TabSwitcherView: View {
     @Environment(\.presentationMode) private var presentationMode
     @ObservedObject var viewModel: BrowserViewModel
-    @ObservedObject private var snapshots = TabSnapshotStore.shared
+    @ObservedObject private var snapshotStore = TabSnapshotStore.shared
     let palette: NovaPalette
 
-    @State private var showPrivate = false
-    @State private var isSelecting = false
-    @State private var selectedIDs: Set<UUID> = []
-    @State private var draggingTabID: UUID?
-    @State private var confirmCloseAll = false
+    @State private var selectedSegment: TabSwitcherSegment
+    @State private var isSelectingMultiple: Bool = false
+    @State private var selectedTabIDs: Set<UUID> = []
+    @State private var showCloseAllConfirmation: Bool = false
+    @State private var draggedTabID: UUID? = nil
 
     private let columns = [
-        GridItem(.adaptive(minimum: 170, maximum: 260), spacing: 14)
+        GridItem(.adaptive(minimum: 220, maximum: 290), spacing: 16)
     ]
 
-    private var visibleTabs: [BrowserTab] {
-        viewModel.tabs.filter { $0.isIncognito == showPrivate }
+    init(viewModel: BrowserViewModel, palette: NovaPalette) {
+        self.viewModel = viewModel
+        self.palette = palette
+        _selectedSegment = State(initialValue: viewModel.activeTab.isIncognito ? .incognito : .normal)
+    }
+
+    private var displayedTabs: [BrowserTab] {
+        let wantIncognito = (selectedSegment == .incognito)
+        return viewModel.tabs.filter { $0.isIncognito == wantIncognito }
     }
 
     var body: some View {
         NavigationView {
             VStack(spacing: 0) {
-                modePicker
-                    .padding(.horizontal, 20)
-                    .padding(.top, 10)
-                    .padding(.bottom, 6)
-
-                ScrollView {
-                    if visibleTabs.isEmpty {
-                        emptyState
-                    } else {
-                        LazyVGrid(columns: columns, spacing: 14) {
-                            ForEach(visibleTabs) { tab in
-                                tabCard(tab)
-                                    .onDrag {
-                                        draggingTabID = tab.id
-                                        return NSItemProvider(object: tab.id.uuidString as NSString)
-                                    }
-                                    .onDrop(of: ["public.text"], delegate: TabDropDelegate(
-                                        targetID: tab.id,
-                                        draggingID: $draggingTabID,
-                                        move: { dragged, target in
-                                            withAnimation(.easeInOut(duration: 0.15)) {
-                                                viewModel.moveTab(dragged, before: target)
-                                            }
-                                        }
-                                    ))
-                            }
-                        }
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 12)
+                // Chrome-style segmented mode switcher
+                HStack(spacing: 12) {
+                    Picker("Modo de pestañas", selection: $selectedSegment) {
+                        Text("Pestañas (\(viewModel.normalTabsCount))")
+                            .tag(TabSwitcherSegment.normal)
+                        Text("Privadas (\(viewModel.incognitoTabsCount))")
+                            .tag(TabSwitcherSegment.incognito)
                     }
-                }
+                    .pickerStyle(SegmentedPickerStyle())
+                    .frame(maxWidth: 340)
 
-                if isSelecting {
-                    selectionBar
-                }
-            }
-            .background(palette.canvasBackground)
-            .navigationTitle(titleText)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .navigationBarLeading) {
-                    Button {
-                        viewModel.createNewTab(isIncognito: showPrivate)
-                        presentationMode.wrappedValue.dismiss()
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 17, weight: .semibold))
-                            .frame(minWidth: 44, minHeight: 44)
-                    }
-                    .accessibilityLabel(showPrivate ? "Nueva pestaña privada" : "Nueva pestaña")
+                    Spacer()
 
-                    if !viewModel.recentlyClosedTabs.isEmpty && !showPrivate {
+                    if !viewModel.recentlyClosedTabs.isEmpty && selectedSegment == .normal && !isSelectingMultiple {
                         Button {
                             viewModel.reopenLastClosedTab()
                             presentationMode.wrappedValue.dismiss()
                         } label: {
-                            Image(systemName: "arrow.uturn.backward")
-                                .font(.system(size: 16, weight: .semibold))
-                                .frame(minWidth: 44, minHeight: 44)
+                            Label("Reabrir cerrada", systemImage: "arrow.uturn.backward.circle")
+                                .font(.system(size: 13, weight: .medium))
                         }
-                        .accessibilityLabel("Reabrir última pestaña cerrada")
+                        .frame(minHeight: NovaMetrics.minTouchTarget)
+                    }
+
+                    if !displayedTabs.isEmpty {
+                        Button(isSelectingMultiple ? "Cancelar" : "Seleccionar") {
+                            isSelectingMultiple.toggle()
+                            selectedTabIDs.removeAll()
+                        }
+                        .font(.system(size: 14, weight: .medium))
+                        .frame(minHeight: NovaMetrics.minTouchTarget)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
+                .background(palette.chromeBackground)
+
+                Divider()
+
+                if displayedTabs.isEmpty {
+                    emptyStateView
+                } else {
+                    ScrollView {
+                        LazyVGrid(columns: columns, spacing: 16) {
+                            ForEach(displayedTabs) { tab in
+                                tabCard(tab)
+                                    .onDrag {
+                                        draggedTabID = tab.id
+                                        return NSItemProvider(object: tab.id.uuidString as NSString)
+                                    }
+                                    .onDrop(
+                                        of: [UTType.text],
+                                        delegate: TabDropDelegate(
+                                            targetTab: tab,
+                                            draggedTabID: $draggedTabID,
+                                            onReorder: { sourceID, targetID in
+                                                viewModel.moveTab(sourceID, before: targetID)
+                                            }
+                                        )
+                                    )
+                            }
+                        }
+                        .padding(20)
                     }
                 }
 
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    if visibleTabs.count > 1 || isSelecting {
-                        Button(isSelecting ? "Cancelar" : "Seleccionar") {
-                            isSelecting.toggle()
-                            selectedIDs.removeAll()
+                if isSelectingMultiple {
+                    multiSelectFooter
+                }
+            }
+            .background(palette.canvasBackground)
+            .navigationTitle(selectedSegment == .incognito ? "Pestañas privadas" : "Pestañas abiertas")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    HStack(spacing: 12) {
+                        Button {
+                            viewModel.createNewTab(isIncognito: selectedSegment == .incognito)
+                            presentationMode.wrappedValue.dismiss()
+                        } label: {
+                            Label(selectedSegment == .incognito ? "Nueva privada" : "Nueva", systemImage: "plus")
                         }
-                        .font(.system(size: 15, weight: .medium))
+
+                        if !displayedTabs.isEmpty && !isSelectingMultiple {
+                            Button {
+                                showCloseAllConfirmation = true
+                            } label: {
+                                Text("Cerrar todas")
+                                    .foregroundColor(palette.danger)
+                            }
+                        }
                     }
-                    if !isSelecting && !visibleTabs.isEmpty {
-                        Button("Cerrar todas") { confirmCloseAll = true }
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(.red)
-                    }
+                }
+
+                ToolbarItem(placement: .confirmationAction) {
                     Button("Listo") {
                         presentationMode.wrappedValue.dismiss()
                     }
-                    .font(.system(size: 15, weight: .semibold))
                 }
             }
             .confirmationDialog(
-                showPrivate ? "¿Cerrar todas las pestañas privadas?" : "¿Cerrar todas las pestañas?",
-                isPresented: $confirmCloseAll,
+                selectedSegment == .incognito
+                    ? "¿Cerrar todas las pestañas privadas?"
+                    : "¿Cerrar todas las pestañas abiertas?",
+                isPresented: $showCloseAllConfirmation,
                 titleVisibility: .visible
             ) {
-                Button("Cerrar todas", role: .destructive) {
-                    if showPrivate {
+                if selectedSegment == .incognito {
+                    Button("Cerrar \(viewModel.incognitoTabsCount) privadas", role: .destructive) {
                         viewModel.closeAllIncognitoTabs()
-                    } else {
+                        selectedSegment = .normal
+                    }
+                } else {
+                    Button("Cerrar todas las pestañas", role: .destructive) {
                         viewModel.closeAllTabs()
                         presentationMode.wrappedValue.dismiss()
                     }
@@ -125,80 +184,85 @@ struct TabSwitcherView: View {
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
-        .onAppear {
-            showPrivate = viewModel.activeTab.isIncognito
-        }
     }
 
-    // MARK: - Pieces
-
-    private var titleText: String {
-        let count = visibleTabs.count
-        return count == 1 ? "1 pestaña" : "\(count) pestañas"
-    }
-
-    private var modePicker: some View {
-        Picker("", selection: $showPrivate) {
-            Text("Pestañas (\(viewModel.normalTabsCount))").tag(false)
-            Text("Privadas (\(viewModel.incognitoTabsCount))").tag(true)
-        }
-        .pickerStyle(SegmentedPickerStyle())
-        .onChange(of: showPrivate) { _ in
-            isSelecting = false
-            selectedIDs.removeAll()
-        }
-    }
-
-    private var emptyState: some View {
-        VStack(spacing: 10) {
-            Image(systemName: showPrivate ? "eye.slash" : "square.on.square")
-                .font(.system(size: 34))
-                .foregroundColor(palette.secondaryText)
-            Text(showPrivate ? "No hay pestañas privadas" : "No hay pestañas abiertas")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundColor(palette.secondaryText)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.top, 80)
-    }
-
-    private var selectionBar: some View {
-        HStack {
-            Text(selectedIDs.isEmpty ? "Toca las pestañas para elegirlas" : "\(selectedIDs.count) seleccionadas")
-                .font(.system(size: 14))
-                .foregroundColor(palette.secondaryText)
+    private var emptyStateView: some View {
+        VStack(spacing: 14) {
             Spacer()
+            Image(systemName: selectedSegment == .incognito ? "eye.slash.fill" : "square.on.square")
+                .font(.system(size: 36))
+                .foregroundColor(selectedSegment == .incognito ? palette.incognitoAccent : palette.secondaryText)
+
+            Text(selectedSegment == .incognito ? "No hay pestañas privadas abiertas" : "No hay pestañas normales abiertas")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(palette.primaryText)
+
             Button {
-                let ids = selectedIDs
-                selectedIDs.removeAll()
-                isSelecting = false
-                for id in ids { viewModel.closeTab(id) }
+                viewModel.createNewTab(isIncognito: selectedSegment == .incognito)
+                presentationMode.wrappedValue.dismiss()
             } label: {
-                Text("Cerrar seleccionadas")
+                Label(selectedSegment == .incognito ? "Abrir pestaña privada" : "Abrir nueva pestaña", systemImage: "plus")
                     .font(.system(size: 14, weight: .semibold))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
+                    .background(selectedSegment == .incognito ? palette.incognitoAccent : palette.accent)
                     .foregroundColor(.white)
-                    .background(selectedIDs.isEmpty ? Color.gray : Color.red)
-                    .clipShape(Capsule())
+                    .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.smallCornerRadius, style: .continuous))
             }
-            .disabled(selectedIDs.isEmpty)
+            .buttonStyle(.plain)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var multiSelectFooter: some View {
+        HStack {
+            Button(selectedTabIDs.count == displayedTabs.count ? "Deseleccionar todo" : "Seleccionar todo") {
+                if selectedTabIDs.count == displayedTabs.count {
+                    selectedTabIDs.removeAll()
+                } else {
+                    selectedTabIDs = Set(displayedTabs.map(\.id))
+                }
+            }
+            .font(.system(size: 14, weight: .medium))
+            .frame(minHeight: NovaMetrics.minTouchTarget)
+
+            Spacer()
+
+            Button {
+                viewModel.closeTabs(selectedTabIDs)
+                selectedTabIDs.removeAll()
+                isSelectingMultiple = false
+            } label: {
+                Text("Cerrar (\(selectedTabIDs.count))")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(selectedTabIDs.isEmpty ? palette.secondaryText : palette.danger)
+            }
+            .disabled(selectedTabIDs.isEmpty)
+            .frame(minHeight: NovaMetrics.minTouchTarget)
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 10)
+        .padding(.vertical, 8)
         .background(palette.chromeBackground)
-        .overlay(Rectangle().fill(palette.border).frame(height: 0.5), alignment: .top)
+        .overlay(Rectangle().frame(height: 0.5).foregroundColor(palette.border), alignment: .top)
     }
 
     private func tabCard(_ tab: BrowserTab) -> some View {
         let isActive = tab.id == viewModel.activeTabID
-        let isChosen = selectedIDs.contains(tab.id)
-        let accent = tab.isIncognito ? palette.incognitoAccent : palette.accent
+        let isSelected = selectedTabIDs.contains(tab.id)
+        let accentColor = tab.isIncognito ? palette.incognitoAccent : palette.accent
+        let snapshot = snapshotStore.image(for: tab.id, isIncognito: tab.isIncognito)
 
-        return VStack(spacing: 0) {
+        return VStack(alignment: .leading, spacing: 0) {
+            // Card Header
             HStack(spacing: 8) {
-                favicon(for: tab)
-                    .frame(width: 18, height: 18)
+                if isSelectingMultiple {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: 18))
+                        .foregroundColor(isSelected ? accentColor : palette.secondaryText)
+                } else {
+                    tabFavicon(for: tab, accentColor: accentColor)
+                }
 
                 Text(tab.title)
                     .font(.system(size: 13, weight: .semibold))
@@ -207,128 +271,140 @@ struct TabSwitcherView: View {
 
                 Spacer(minLength: 4)
 
-                if isSelecting {
-                    Image(systemName: isChosen ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 20))
-                        .foregroundColor(isChosen ? accent : palette.secondaryText)
-                } else {
+                if !isSelectingMultiple {
                     Button {
                         viewModel.closeTab(tab.id)
                     } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 12, weight: .bold))
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 18))
                             .foregroundColor(palette.secondaryText)
-                            .frame(width: 32, height: 32)
+                            .frame(width: 34, height: 34)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Cerrar \(tab.title)")
                 }
             }
-            .padding(.leading, 10)
-            .padding(.trailing, 4)
-            .frame(height: 38)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(palette.chromeBackground)
 
-            thumbnail(for: tab)
-                .frame(maxWidth: .infinity)
-                .aspectRatio(4.0 / 3.0, contentMode: .fit)
-                .clipped()
+            Divider()
+
+            // Visual Preview (4:3 Card)
+            ZStack(alignment: .bottomLeading) {
+                if let snapshot = snapshot, !tab.isStartPage {
+                    Image(uiImage: snapshot)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                        .frame(height: 146)
+                        .frame(maxWidth: .infinity)
+                        .clipped()
+                } else {
+                    VStack(spacing: 8) {
+                        Image(systemName: tab.isIncognito ? "eye.slash.fill" : (tab.isStartPage ? "sparkles" : "globe"))
+                            .font(.system(size: 26))
+                            .foregroundColor(accentColor.opacity(0.85))
+                        Text(tab.currentHost ?? "Página de inicio NOVA")
+                            .font(.system(size: 12))
+                            .foregroundColor(palette.secondaryText)
+                            .lineLimit(1)
+                            .padding(.horizontal, 12)
+                    }
+                    .frame(height: 146)
+                    .frame(maxWidth: .infinity)
+                    .background(palette.subtleFill)
+                }
+
+                HStack(spacing: 6) {
+                    if tab.isDesktopMode {
+                        Text("Escritorio")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.68))
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    Spacer()
+                    if isActive {
+                        Text("Activa")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(accentColor)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                }
+                .padding(8)
+            }
         }
         .background(palette.elevatedSurface)
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(
-                    (isActive || isChosen) ? accent : palette.border,
-                    lineWidth: (isActive || isChosen) ? 2.5 : 1
-                )
+            RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous)
+                .stroke((isSelected || isActive) ? accentColor : palette.border, lineWidth: (isSelected || isActive) ? 2 : 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .opacity(draggingTabID == tab.id ? 0.55 : 1)
-        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous))
+        .contentShape(Rectangle())
         .onTapGesture {
-            if isSelecting {
-                if isChosen { selectedIDs.remove(tab.id) } else { selectedIDs.insert(tab.id) }
+            if isSelectingMultiple {
+                if isSelected {
+                    selectedTabIDs.remove(tab.id)
+                } else {
+                    selectedTabIDs.insert(tab.id)
+                }
             } else {
                 viewModel.selectTab(tab.id)
                 presentationMode.wrappedValue.dismiss()
             }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel(tab.title + (isActive ? ", pestaña activa" : ""))
-        .accessibilityAddTraits(.isButton)
-    }
-
-    @ViewBuilder
-    private func thumbnail(for tab: BrowserTab) -> some View {
-        // Reading `revision` makes the card refresh when a new thumbnail is captured.
-        let _ = snapshots.revision
-        if let image = snapshots.image(for: tab.id, isIncognito: tab.isIncognito) {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        } else {
-            ZStack {
-                palette.canvasBackground
-                VStack(spacing: 6) {
-                    Image(systemName: tab.isIncognito ? "eye.slash.fill" : (tab.isStartPage ? "sparkles" : "globe"))
-                        .font(.system(size: 26))
-                        .foregroundColor(tab.isIncognito ? palette.incognitoAccent : palette.accent)
-                    Text(tab.isStartPage ? "Página de inicio" : (tab.currentHost ?? ""))
-                        .font(.system(size: 11))
-                        .foregroundColor(palette.secondaryText)
-                        .lineLimit(1)
+        .contextMenu {
+            if let firstSameMode = displayedTabs.first, firstSameMode.id != tab.id {
+                Button {
+                    viewModel.moveTab(tab.id, before: firstSameMode.id)
+                } label: {
+                    Label("Mover al principio", systemImage: "arrow.up.to.line")
                 }
+            }
+            if viewModel.tabs.count > 1 {
+                Button {
+                    viewModel.closeOtherTabs(keeping: tab.id)
+                } label: {
+                    Label("Cerrar otras pestañas", systemImage: "xmark.square")
+                }
+            }
+            Button(role: .destructive) {
+                viewModel.closeTab(tab.id)
+            } label: {
+                Label("Cerrar pestaña", systemImage: "trash")
             }
         }
     }
 
     @ViewBuilder
-    private func favicon(for tab: BrowserTab) -> some View {
-        if tab.isIncognito {
-            Image(systemName: "eye.slash.fill")
-                .font(.system(size: 12))
-                .foregroundColor(palette.incognitoAccent)
-        } else if tab.isStartPage {
-            Image(systemName: "sparkles")
-                .font(.system(size: 12))
-                .foregroundColor(palette.accent)
-        } else if let host = tab.currentHost, let url = URL(string: "https://\(host)/favicon.ico") {
-            // Fetched from the visited site itself (no third-party favicon service), cached by URLCache.
-            AsyncImage(url: url) { phase in
-                if let image = phase.image {
-                    image.resizable().scaledToFit()
-                } else {
+    private func tabFavicon(for tab: BrowserTab, accentColor: Color) -> some View {
+        if let faviconURL = tab.faviconURL {
+            AsyncImage(url: faviconURL) { phase in
+                switch phase {
+                case .success(let img):
+                    img
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .frame(width: 16, height: 16)
+                        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                default:
                     Image(systemName: "globe")
-                        .font(.system(size: 12))
-                        .foregroundColor(palette.accent)
+                        .font(.system(size: 13))
+                        .foregroundColor(accentColor)
+                        .frame(width: 16, height: 16)
                 }
             }
         } else {
-            Image(systemName: "globe")
-                .font(.system(size: 12))
-                .foregroundColor(palette.accent)
+            Image(systemName: tab.isIncognito ? "eye.slash.fill" : (tab.isStartPage ? "sparkles" : "globe"))
+                .font(.system(size: 13))
+                .foregroundColor(accentColor)
+                .frame(width: 16, height: 16)
         }
-    }
-}
-
-/// Live reordering: hovering a dragged card over another one swaps their positions.
-private struct TabDropDelegate: DropDelegate {
-    let targetID: UUID
-    @Binding var draggingID: UUID?
-    let move: (UUID, UUID) -> Void
-
-    func dropEntered(info: DropInfo) {
-        guard let dragged = draggingID, dragged != targetID else { return }
-        move(dragged, targetID)
-    }
-
-    func dropUpdated(info: DropInfo) -> DropProposal? {
-        DropProposal(operation: .move)
-    }
-
-    func performDrop(info: DropInfo) -> Bool {
-        draggingID = nil
-        return true
     }
 }

@@ -73,27 +73,24 @@ struct MainBrowserView: View {
                         )
                     }
 
+                    // Non-intrusive Blank Page Recovery Banner
+                    if viewModel.activeTab.blankPageSuspected && !viewModel.activeTab.isStartPage && viewModel.activeTab.errorMessage == nil {
+                        blankPageBanner
+                            .padding(.horizontal, 16)
+                            .padding(.top, 10)
+                    }
+
                     // Active Translation Status Pill
                     if (viewModel.activeTab.isTranslating || viewModel.activeTab.isPageTranslated) && !viewModel.activeTab.isStartPage {
                         translationBanner
-                            .padding(.top, 8)
-                    }
-
-                    // Blank page recovery banner (never covers the page)
-                    if viewModel.activeTab.blankPageSuspected && !viewModel.activeTab.isStartPage {
-                        VStack {
-                            blankPageBanner
-                                .padding(.horizontal, 16)
-                                .padding(.top, 10)
-                            Spacer()
-                        }
+                            .padding(.top, viewModel.activeTab.blankPageSuspected ? 64 : 8)
                     }
 
                     // Save Password Prompt Card
                     if let pending = viewModel.activeTab.pendingCredentialSave, !viewModel.activeTab.isStartPage {
                         saveCredentialBanner(pending)
                             .padding(.horizontal, 16)
-                            .padding(.top, (viewModel.activeTab.isPageTranslated || viewModel.activeTab.isTranslating) ? 52 : 10)
+                            .padding(.top, (viewModel.activeTab.isPageTranslated || viewModel.activeTab.isTranslating) ? 54 : 10)
                     }
 
                     if isAddressFocused {
@@ -177,51 +174,101 @@ struct MainBrowserView: View {
                 ShareSheetView(activityItems: [url])
             }
         }
+        .sheet(item: $viewModel.activePopupSession, onDismiss: {
+            viewModel.closePopupSession()
+        }) { session in
+            WebPopupSheetView(session: session, onClose: {
+                viewModel.closePopupSession()
+            })
+            .preferredColorScheme(viewModel.resolvedColorScheme)
+        }
+        .alert(
+            "Traducir con Google Translate",
+            isPresented: Binding(
+                get: { viewModel.pendingTranslationLanguage != nil },
+                set: { if !$0 { viewModel.pendingTranslationLanguage = nil } }
+            )
+        ) {
+            Button("Traducir página") {
+                viewModel.confirmTranslationPrivacyAndTranslate()
+            }
+            Button("Cancelar", role: .cancel) {
+                viewModel.pendingTranslationLanguage = nil
+            }
+        } message: {
+            Text("El texto visible de esta página se enviará al servicio externo de Google Translate para mostrarlo en el idioma seleccionado.")
+        }
+        .alert(
+            "Inicio de sesión restringido en WebView",
+            isPresented: Binding(
+                get: { viewModel.pendingSystemBrowserSignInURL != nil },
+                set: { if !$0 { viewModel.pendingSystemBrowserSignInURL = nil } }
+            )
+        ) {
+            Button("Abrir en Safari") {
+                viewModel.openPendingSignInInSafari()
+            }
+            Button("Cancelar", role: .cancel) {
+                viewModel.pendingSystemBrowserSignInURL = nil
+            }
+        } message: {
+            Text("Este proveedor bloquea el acceso integrado por seguridad (403 disallowed_useragent). Puedes continuar el inicio de sesión directamente en Safari.")
+        }
     }
 
     private var blankPageBanner: some View {
         HStack(spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(.orange)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("La página no muestra contenido")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(palette.primaryText)
-                Text("Puede que un recurso haya fallado o se haya bloqueado.")
-                    .font(.system(size: 11))
-                    .foregroundColor(palette.secondaryText)
-                    .lineLimit(1)
-            }
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 16))
+                .foregroundColor(palette.shieldPaused)
+
+            Text("Esta página parece estar en blanco.")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(palette.primaryText)
+                .lineLimit(1)
+
             Spacer(minLength: 4)
-            Button("Recargar") { viewModel.retryBlankPage(withoutBlocker: false) }
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(palette.accent)
-                .buttonStyle(.plain)
-            if viewModel.settings.adBlockerEnabled && !viewModel.isCurrentSiteWhitelisted {
-                Button("Sin bloqueador") { viewModel.retryBlankPage(withoutBlocker: true) }
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(palette.accent)
-                    .buttonStyle(.plain)
+
+            Button("Recargar") {
+                viewModel.retryBlankPage(withoutBlocker: false)
             }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundColor(palette.accent)
+            .buttonStyle(.plain)
+
+            if viewModel.settings.adBlockerEnabled && !viewModel.isCurrentSiteWhitelisted {
+                Button("Sin bloqueador") {
+                    viewModel.retryBlankPage(withoutBlocker: true)
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(palette.accent)
+                .foregroundColor(.white)
+                .clipShape(Capsule())
+                .buttonStyle(.plain)
+            }
+
             Button {
-                viewModel.dismissBlankPageBanner()
+                viewModel.handleBlankPageWatchdog(tabID: viewModel.activeTabID, isSuspectedBlank: false)
             } label: {
                 Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 12, weight: .bold))
                     .foregroundColor(palette.secondaryText)
+                    .frame(width: 28, height: 28)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Cerrar aviso")
         }
-        .padding(12)
-        .frame(maxWidth: 560)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .frame(maxWidth: 620)
         .background(palette.chromeBackground)
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous)
                 .stroke(palette.border, lineWidth: 0.8)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous))
         .shadow(color: Color.black.opacity(0.18), radius: 8, x: 0, y: 3)
     }
 
@@ -305,10 +352,10 @@ struct MainBrowserView: View {
         .frame(maxWidth: 520)
         .background(palette.chromeBackground)
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous)
                 .stroke(palette.border, lineWidth: 0.8)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous))
         .shadow(color: Color.black.opacity(0.22), radius: 10, x: 0, y: 4)
     }
 
@@ -320,8 +367,36 @@ struct MainBrowserView: View {
                 .keyboardShortcut("t", modifiers: .command)
             Button("") { viewModel.closeTab(viewModel.activeTabID) }
                 .keyboardShortcut("w", modifiers: .command)
+            Button("") { viewModel.reopenLastClosedTab() }
+                .keyboardShortcut("t", modifiers: [.command, .shift])
         }
         .frame(width: 0, height: 0)
         .opacity(0)
+    }
+}
+
+private struct WebPopupSheetView: View {
+    @ObservedObject var session: WebPopupSession
+    let onClose: () -> Void
+
+    var body: some View {
+        NavigationView {
+            PopupWebViewRepresentable(webView: session.webView)
+                .navigationTitle(session.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        if session.isLoading {
+                            ProgressView()
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Cerrar") {
+                            onClose()
+                        }
+                    }
+                }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
     }
 }

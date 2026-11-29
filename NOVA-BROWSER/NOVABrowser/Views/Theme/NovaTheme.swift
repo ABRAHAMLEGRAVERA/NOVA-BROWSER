@@ -1,16 +1,27 @@
 import SwiftUI
 
+enum NovaMetrics {
+    static let minTouchTarget: CGFloat = 44
+    static let toolbarHeight: CGFloat = 52
+    static let addressBarHeight: CGFloat = 36
+    static let cardCornerRadius: CGFloat = 14
+    static let smallCornerRadius: CGFloat = 10
+    static let cardSpacing: CGFloat = 14
+}
+
 struct NovaPalette {
     let chromeBackground: Color
     let canvasBackground: Color
     let elevatedSurface: Color
     let addressBarBackground: Color
+    let subtleFill: Color
     let border: Color
     let primaryText: Color
     let secondaryText: Color
     let accent: Color
     let shieldActive: Color
     let shieldPaused: Color
+    let danger: Color
     let incognitoAccent: Color
 
     static func resolve(colorScheme: ColorScheme, isIncognito: Bool) -> NovaPalette {
@@ -20,12 +31,14 @@ struct NovaPalette {
                 canvasBackground: Color(hex: "#100F14"),
                 elevatedSurface: Color(hex: "#2B2836"),
                 addressBarBackground: Color(hex: "#322E40"),
+                subtleFill: Color(hex: "#252130"),
                 border: Color(hex: "#423D54"),
                 primaryText: Color(hex: "#F5F5F7"),
                 secondaryText: Color(hex: "#AEAEB8"),
                 accent: Color(hex: "#BF5AF2"),
                 shieldActive: Color(hex: "#30D158"),
                 shieldPaused: Color(hex: "#FFD60A"),
+                danger: Color(hex: "#FF453A"),
                 incognitoAccent: Color(hex: "#BF5AF2")
             )
         }
@@ -36,12 +49,14 @@ struct NovaPalette {
                 canvasBackground: Color(hex: "#111113"),
                 elevatedSurface: Color(hex: "#2C2C2E"),
                 addressBarBackground: Color(hex: "#2C2C2F"),
+                subtleFill: Color(hex: "#242426"),
                 border: Color(hex: "#38383A"),
                 primaryText: Color(hex: "#FFFFFF"),
                 secondaryText: Color(hex: "#98989F"),
                 accent: Color(hex: "#0A84FF"),
                 shieldActive: Color(hex: "#30D158"),
                 shieldPaused: Color(hex: "#FFD60A"),
+                danger: Color(hex: "#FF453A"),
                 incognitoAccent: Color(hex: "#BF5AF2")
             )
         } else {
@@ -50,12 +65,14 @@ struct NovaPalette {
                 canvasBackground: Color(hex: "#FFFFFF"),
                 elevatedSurface: Color(hex: "#FFFFFF"),
                 addressBarBackground: Color(hex: "#E3E3E8"),
+                subtleFill: Color(hex: "#EFEFF4"),
                 border: Color(hex: "#D1D1D6"),
                 primaryText: Color(hex: "#1C1C1E"),
                 secondaryText: Color(hex: "#6E6E73"),
                 accent: Color(hex: "#007AFF"),
                 shieldActive: Color(hex: "#34C759"),
                 shieldPaused: Color(hex: "#FF9F0A"),
+                danger: Color(hex: "#FF3B30"),
                 incognitoAccent: Color(hex: "#AF52DE")
             )
         }

@@ -2,16 +2,6 @@ import SwiftUI
 import UIKit
 import WebKit
 
-/// Runs a closure that needs MainActor isolation synchronously. WebKit delegate callbacks are always delivered
-/// on the main thread; this is only used where WebKit demands a synchronous answer (e.g. createWebViewWith).
-@inline(__always)
-private func assumeMainActor<T>(_ operation: @MainActor () -> T) -> T {
-    precondition(Thread.isMainThread, "Expected to run on the main thread")
-    return withoutActuallyEscaping(operation) { fn in
-        unsafeBitCast(fn, to: (() -> T).self)()
-    }
-}
-
 final class WebViewHostContainer: UIView {
     weak var currentWebView: WKWebView?
 
@@ -34,12 +24,12 @@ final class WebViewHostContainer: UIView {
             currentWebView = webView
 
             webView.scrollView.contentInsetAdjustmentBehavior = .never
-            // Frame-based layout only: mixing Auto Layout constraints with manual frame assignment made
-            // the web view fight itself during rotation / Split View changes.
             webView.translatesAutoresizingMaskIntoConstraints = true
             webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             webView.frame = bounds
             addSubview(webView)
+            setNeedsLayout()
+            layoutIfNeeded()
         }
     }
 }
@@ -56,6 +46,14 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     private var canGoBackObservation: NSKeyValueObservation?
     private var canGoForwardObservation: NSKeyValueObservation?
 
+    private let desktopLock = NSLock()
+    private var desktopModeEnabled: Bool = false
+
+    private var crashRecoveryTimestamps: [Date] = []
+    private var upgradedHTTPSURLs: Set<String> = []
+    private var httpFallbackHosts: Set<String> = []
+    private var blankCheckToken: UUID?
+
     init(tabID: UUID, viewModel: BrowserViewModel, adBlockFilter: AdBlockQuickFilter) {
         self.tabID = tabID
         self.viewModel = viewModel
@@ -65,6 +63,19 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
 
     deinit {
         invalidateObservers()
+    }
+
+    func setDesktopMode(_ enabled: Bool) {
+        desktopLock.lock()
+        desktopModeEnabled = enabled
+        desktopLock.unlock()
+    }
+
+    func isDesktopModeEnabled() -> Bool {
+        desktopLock.lock()
+        let val = desktopModeEnabled
+        desktopLock.unlock()
+        return val
     }
 
     func attachObservers(to webView: WKWebView) {
@@ -115,6 +126,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     }
 
     func invalidateObservers() {
+        blankCheckToken = nil
         titleObservation?.invalidate()
         urlObservation?.invalidate()
         progressObservation?.invalidate()
@@ -156,6 +168,17 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             return
         }
 
+        if message.name == "novaBlobDownload",
+           let body = message.body as? [String: Any] {
+            Task { @MainActor in
+                self.viewModel?.downloadManager.handleBlobMessage(body)
+                if (body["action"] as? String) == "start" {
+                    self.viewModel?.showToast("Descargando archivo...")
+                }
+            }
+            return
+        }
+
         if message.name == "novaPageEvent",
            let body = message.body as? [String: Any],
            let type = body["type"] as? String {
@@ -171,6 +194,10 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
                         password: password
                     )
                 }
+            } else if type == "dynamicTranslationNeeded" {
+                Task { @MainActor in
+                    self.viewModel?.handleDynamicTranslationUpdate(tabID: currentTabID)
+                }
             }
         }
     }
@@ -182,12 +209,8 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         preferences: WKWebpagePreferences,
         decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
     ) {
-        let currentTabID = self.tabID
-
-        // Per-tab desktop/mobile mode is applied through the real WebKit content mode (not only the UA string),
-        // so viewport handling matches what the page is told it is rendering for.
-        let wantsDesktop = assumeMainActor { self.viewModel?.isDesktopMode(tabID: currentTabID) ?? false }
-        preferences.preferredContentMode = wantsDesktop ? .desktop : .recommended
+        preferences.allowsContentJavaScript = true
+        preferences.preferredContentMode = isDesktopModeEnabled() ? .desktop : .recommended
 
         guard let url = navigationAction.request.url else {
             decisionHandler(.allow, preferences)
@@ -202,8 +225,18 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             return
         }
 
+        let currentTabID = self.tabID
         let currentHost = webView.url?.host
         let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+
+        if isMainFrame, BrowserIdentity.looksLikeEmbeddedSignInRejection(url) {
+            Task { @MainActor in
+                self.viewModel?.offerSystemBrowserSignIn(for: url, tabID: currentTabID)
+            }
+            decisionHandler(.cancel, preferences)
+            return
+        }
+
         if adBlockFilter.shouldBlockNavigationURL(url, currentHost: currentHost, isMainFrame: isMainFrame) {
             Task { @MainActor in
                 self.viewModel?.recordBlockedItems(tabID: currentTabID, count: 1)
@@ -212,12 +245,38 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             return
         }
 
+        if isMainFrame,
+           navigationAction.navigationType != .backForward,
+           url.scheme?.lowercased() == "http",
+           let host = url.host?.lowercased(),
+           !httpFallbackHosts.contains(host),
+           !Self.isLocalOrIPHost(host),
+           adBlockFilter.shouldUpgradeHTTPToHTTPS(),
+           var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            comps.scheme = "https"
+            if let httpsURL = comps.url {
+                upgradedHTTPSURLs.insert(httpsURL.absoluteString)
+                decisionHandler(.cancel, preferences)
+                var req = URLRequest(url: httpsURL)
+                req.cachePolicy = navigationAction.request.cachePolicy
+                webView.load(req)
+                return
+            }
+        }
+
         if navigationAction.shouldPerformDownload {
             decisionHandler(.download, preferences)
             return
         }
 
         if navigationAction.targetFrame == nil {
+            if adBlockFilter.shouldBlockPopupURL(url, sourceHost: currentHost) {
+                Task { @MainActor in
+                    self.viewModel?.recordBlockedItems(tabID: currentTabID, count: 1)
+                }
+                decisionHandler(.cancel, preferences)
+                return
+            }
             Task { @MainActor in
                 self.viewModel?.openLinkInNewTab(url: url, inheritIncognitoFrom: currentTabID)
             }
@@ -228,11 +287,31 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         decisionHandler(.allow, preferences)
     }
 
+    private static func isLocalOrIPHost(_ host: String) -> Bool {
+        if host == "localhost" || host.hasSuffix(".local") { return true }
+        let octets = host.split(separator: ".")
+        return octets.count == 4 && octets.allSatisfy { Int($0) != nil }
+    }
+
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationResponse: WKNavigationResponse,
         decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
     ) {
+        let currentTabID = self.tabID
+
+        if let http = navigationResponse.response as? HTTPURLResponse,
+           navigationResponse.isForMainFrame,
+           http.statusCode == 403,
+           BrowserIdentity.looksLikeEmbeddedSignInRejection(navigationResponse.response.url) {
+            let targetURL = navigationResponse.response.url ?? webView.url
+            Task { @MainActor in
+                self.viewModel?.offerSystemBrowserSignIn(for: targetURL, tabID: currentTabID)
+            }
+            decisionHandler(.cancel)
+            return
+        }
+
         let mime = (navigationResponse.response.mimeType ?? "").lowercased()
         let ext = navigationResponse.response.url?.pathExtension.lowercased() ?? ""
         let isStreamingMediaManifest = mime.contains("mpegurl")
@@ -243,20 +322,6 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
 
         if isStreamingMediaManifest {
             decisionHandler(.allow)
-            return
-        }
-
-        if let http = navigationResponse.response as? HTTPURLResponse,
-           navigationResponse.isForMainFrame,
-           http.statusCode == 403,
-           BrowserIdentity.looksLikeEmbeddedSignInRejection(http.url) {
-            // The identity provider refuses this embedded sign-in. Do not leave a dead page: explain and
-            // offer the system browser. NOTE: a session started there is not shared with NOVA.
-            let rejectedURL = http.url
-            Task { @MainActor in
-                self.viewModel?.offerSystemBrowserSignIn(for: rejectedURL)
-            }
-            decisionHandler(.cancel)
             return
         }
 
@@ -280,8 +345,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         let url = navigationAction.request.url
         let currentTabID = self.tabID
         Task { @MainActor in
-            self.viewModel?.handleStartedWKDownload(download, url: url, webView: webView)
-            self.viewModel?.closeTabIfItOnlyExistedForDownload(tabID: currentTabID)
+            self.viewModel?.handleStartedWKDownload(download, url: url, webView: webView, tabID: currentTabID)
         }
     }
 
@@ -289,15 +353,25 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         let url = navigationResponse.response.url
         let currentTabID = self.tabID
         Task { @MainActor in
-            self.viewModel?.handleStartedWKDownload(download, url: url, webView: webView)
-            self.viewModel?.closeTabIfItOnlyExistedForDownload(tabID: currentTabID)
+            self.viewModel?.handleStartedWKDownload(download, url: url, webView: webView, tabID: currentTabID)
         }
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        blankCheckToken = nil
         let currentTabID = self.tabID
         Task { @MainActor in
             self.viewModel?.handleDidStartNavigation(tabID: currentTabID)
+        }
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        let currentTabID = self.tabID
+        let url = webView.url
+        let canBack = webView.canGoBack
+        let canFwd = webView.canGoForward
+        Task { @MainActor in
+            self.viewModel?.handleDidCommitNavigation(tabID: currentTabID, url: url, canGoBack: canBack, canGoForward: canFwd)
         }
     }
 
@@ -305,50 +379,64 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         let currentTabID = self.tabID
         let title = webView.title
         let url = webView.url
+        let canBack = webView.canGoBack
+        let canFwd = webView.canGoForward
         Task { @MainActor in
+            self.viewModel?.handleWebViewHistoryFlags(tabID: currentTabID, canGoBack: canBack, canGoForward: canFwd)
             self.viewModel?.handleDidFinishNavigation(tabID: currentTabID, url: url, title: title)
         }
-        scheduleBlankPageCheck(for: webView, delay: 3.5, final: false)
-        scheduleBlankPageCheck(for: webView, delay: 9.0, final: true)
+        scheduleBlankPageChecks(for: webView)
     }
 
-    /// Detects pages that "finished" loading but show nothing (failed scripts, blocked resources, dead sessions).
-    /// It never covers the page: it only raises a dismissible banner with recovery options, and clears itself
-    /// if content shows up later (slow SPAs on the A8X).
-    private func scheduleBlankPageCheck(for webView: WKWebView, delay: TimeInterval, final: Bool) {
-        let currentTabID = self.tabID
-        let expectedURL = webView.url
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak webView, weak self] in
-            guard let webView = webView, let self = self else { return }
-            guard webView.url == expectedURL, !webView.isLoading,
-                  let url = webView.url, url.absoluteString != "about:blank" else { return }
-            let js = """
-            (function() {
-                try {
-                    if (document.contentType && document.contentType !== 'text/html') return -1;
-                    var b = document.body;
-                    if (!b) return 0;
-                    var text = (b.innerText || '').trim().length;
-                    var media = b.querySelectorAll('img,video,canvas,svg,iframe,object,embed,input,button').length;
-                    return text + media;
-                } catch (e) { return -1; }
-            })();
-            """
-            webView.evaluateJavaScript(js) { result, _ in
-                let count = (result as? NSNumber)?.intValue ?? -1
-                Task { @MainActor in
-                    if count == 0 {
-                        self.viewModel?.setBlankPageSuspected(tabID: currentTabID, suspected: true)
-                    } else if count > 0 {
-                        self.viewModel?.setBlankPageSuspected(tabID: currentTabID, suspected: false)
+    private func scheduleBlankPageChecks(for webView: WKWebView) {
+        guard let url = webView.url, url.absoluteString != "about:blank" else { return }
+        let token = UUID()
+        blankCheckToken = token
+
+        for delay in [3.5, 9.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak webView] in
+                guard let self = self,
+                      self.blankCheckToken == token,
+                      let wv = webView,
+                      !wv.isLoading else { return }
+
+                let probeJS = """
+                (function() {
+                    var type = (document.contentType || '').toLowerCase();
+                    if (type && type.indexOf('html') === -1) return { html: false, empty: false };
+                    var body = document.body;
+                    if (!body) return { html: true, empty: true };
+                    var text = (body.innerText || '').trim();
+                    var media = body.querySelector('video, canvas, iframe, img, svg, embed, object');
+                    return { html: true, empty: (text.length === 0 && !media && body.children.length === 0) };
+                })();
+                """
+                wv.evaluateJavaScript(probeJS) { [weak self] result, _ in
+                    guard let self = self, self.blankCheckToken == token else { return }
+                    guard let dict = result as? [String: Any],
+                          (dict["html"] as? Bool) == true else { return }
+                    let isEmpty = (dict["empty"] as? Bool) ?? false
+                    let currentTabID = self.tabID
+                    Task { @MainActor in
+                        self.viewModel?.handleBlankPageWatchdog(tabID: currentTabID, isSuspectedBlank: isEmpty)
                     }
                 }
             }
-            _ = final
         }
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if let failingURLString = (error as NSError).userInfo[NSURLErrorFailingURLStringErrorKey] as? String,
+           upgradedHTTPSURLs.remove(failingURLString) != nil,
+           var comps = URLComponents(string: failingURLString),
+           let host = comps.host?.lowercased() {
+            httpFallbackHosts.insert(host)
+            comps.scheme = "http"
+            if let httpURL = comps.url {
+                webView.load(URLRequest(url: httpURL))
+                return
+            }
+        }
         handleLoadError(error, failingURL: webView.url)
     }
 
@@ -357,11 +445,25 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        // WebKit killed the page's process (usually memory pressure on a 2 GB device). Recover in a controlled way:
-        // reload from the real URL at most twice, then show an explicit error instead of looping.
-        let currentTabID = self.tabID
-        Task { @MainActor in
-            self.viewModel?.handleWebContentProcessTerminated(tabID: currentTabID)
+        let now = Date()
+        crashRecoveryTimestamps = crashRecoveryTimestamps.filter { now.timeIntervalSince($0) < 15.0 }
+        if crashRecoveryTimestamps.count >= 2 {
+            let currentTabID = self.tabID
+            let failing = webView.url?.absoluteString
+            Task { @MainActor in
+                self.viewModel?.handleDidFailNavigation(
+                    tabID: currentTabID,
+                    message: "Esta página superó la memoria disponible del iPad y se detuvo.",
+                    failedURLString: failing
+                )
+            }
+            return
+        }
+        crashRecoveryTimestamps.append(now)
+        if let currentURL = webView.url, currentURL.absoluteString != "about:blank" {
+            webView.load(URLRequest(url: currentURL))
+        } else {
+            webView.reload()
         }
     }
 
@@ -399,37 +501,62 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             return nil
         }
 
-        // Plain target="_blank" links do not need an opener: a regular new tab is enough (and cheaper).
-        let isPlainLink = navigationAction.navigationType == .linkActivated
-            && !BrowserIdentity.isAuthenticationHost(targetURL?.host)
-            && !BrowserIdentity.isAuthenticationHost(sourceHost)
-        if isPlainLink {
-            if let url = targetURL, url.absoluteString != "about:blank" {
-                Task { @MainActor in
-                    self.viewModel?.openLinkInNewTab(url: url, inheritIncognitoFrom: currentTabID)
-                }
+        // Standard new-window links outside auth providers open cleanly as a linked tab
+        if navigationAction.navigationType == .linkActivated,
+           let url = targetURL,
+           let host = url.host,
+           !BrowserIdentity.isAuthenticationHost(host) {
+            Task { @MainActor in
+                self.viewModel?.openLinkInNewTab(url: url, inheritIncognitoFrom: currentTabID)
             }
             return nil
         }
 
-        // Script-opened windows (Google Identity / OAuth / payment popups) must keep `window.opener` and the
-        // configuration WebKit gives us, otherwise the login finishes in a window nobody listens to and the
-        // original page stays blank. WebKit already refuses window.open without a user gesture
-        // (javaScriptCanOpenWindowsAutomatically = false), so reaching this point means the user asked for it.
-        return assumeMainActor {
-            self.viewModel?.openPopupTab(
-                configuration: configuration,
-                openerTabID: currentTabID,
-                targetURL: targetURL
+        // Create a real linked WKWebView preserving window.opener, postMessage(), about:blank initialization, and window.close()
+        let popupWebView = WKWebView(frame: .zero, configuration: configuration)
+        popupWebView.customUserAgent = webView.customUserAgent
+        popupWebView.allowsBackForwardNavigationGestures = true
+        popupWebView.scrollView.contentInsetAdjustmentBehavior = .never
+        popupWebView.isOpaque = true
+        popupWebView.backgroundColor = .systemBackground
+
+        Task { @MainActor in
+            self.viewModel?.presentPopupSession(
+                webView: popupWebView,
+                initialURL: targetURL,
+                parentTabID: currentTabID
             )
         }
+        return popupWebView
     }
 
-    func webViewDidClose(_ webView: WKWebView) {
-        let currentTabID = self.tabID
-        Task { @MainActor in
-            self.viewModel?.closeTab(currentTabID)
+    func webView(
+        _ webView: WKWebView,
+        requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+        initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        let mediaName: String
+        switch type {
+        case .camera: mediaName = "la cámara"
+        case .microphone: mediaName = "el micrófono"
+        case .cameraAndMicrophone: mediaName = "la cámara y el micrófono"
+        @unknown default: mediaName = "cámara/micrófono"
         }
+
+        guard let presenter = topMostViewController() else {
+            decisionHandler(.deny)
+            return
+        }
+        let alert = UIAlertController(
+            title: "Permiso multimedia",
+            message: "\(origin.host) solicita acceso a \(mediaName).",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: "No permitir", style: .cancel) { _ in decisionHandler(.deny) })
+        alert.addAction(UIAlertAction(title: "Permitir", style: .default) { _ in decisionHandler(.grant) })
+        presenter.present(alert, animated: true)
     }
 
     func webView(
@@ -503,6 +630,102 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     }
 }
 
+final class PopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
+    private weak var session: WebPopupSession?
+    private weak var viewModel: BrowserViewModel?
+    private var titleObs: NSKeyValueObservation?
+    private var urlObs: NSKeyValueObservation?
+    private var loadingObs: NSKeyValueObservation?
+
+    init(session: WebPopupSession, viewModel: BrowserViewModel) {
+        self.session = session
+        self.viewModel = viewModel
+        super.init()
+        let wv = session.webView
+        titleObs = wv.observe(\.title, options: [.initial, .new]) { [weak session] _, change in
+            let t = (change.newValue ?? nil)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            Task { @MainActor in
+                if let t = t, !t.isEmpty {
+                    session?.title = t
+                }
+            }
+        }
+        urlObs = wv.observe(\.url, options: [.initial, .new]) { [weak session] _, change in
+            let abs = change.newValue??.absoluteString
+            Task { @MainActor in
+                if let abs = abs, abs != "about:blank" {
+                    session?.urlString = abs
+                }
+            }
+        }
+        loadingObs = wv.observe(\.isLoading, options: [.initial, .new]) { [weak session] _, change in
+            let loading = change.newValue ?? false
+            Task { @MainActor in
+                session?.isLoading = loading
+            }
+        }
+    }
+
+    deinit {
+        titleObs?.invalidate()
+        urlObs?.invalidate()
+        loadingObs?.invalidate()
+    }
+
+    func webViewDidClose(_ webView: WKWebView) {
+        Task { @MainActor in
+            self.viewModel?.closePopupSession()
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        guard let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        if !URLResolver.isWebScheme(url) {
+            if UIApplication.shared.canOpenURL(url) {
+                UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            }
+            decisionHandler(.cancel)
+            return
+        }
+        if BrowserIdentity.looksLikeEmbeddedSignInRejection(url) {
+            Task { @MainActor in
+                self.viewModel?.offerSystemBrowserSignIn(for: url, tabID: self.session?.parentTabID)
+                self.viewModel?.closePopupSession()
+            }
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        if let http = navigationResponse.response as? HTTPURLResponse,
+           navigationResponse.isForMainFrame,
+           http.statusCode == 403,
+           BrowserIdentity.looksLikeEmbeddedSignInRejection(navigationResponse.response.url) {
+            let targetURL = navigationResponse.response.url ?? webView.url
+            Task { @MainActor in
+                self.viewModel?.offerSystemBrowserSignIn(for: targetURL, tabID: self.session?.parentTabID)
+                self.viewModel?.closePopupSession()
+            }
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+}
+
 struct WebViewRepresentable: UIViewRepresentable {
     @ObservedObject var viewModel: BrowserViewModel
     let tab: BrowserTab
@@ -520,6 +743,27 @@ struct WebViewRepresentable: UIViewRepresentable {
             var request = URLRequest(url: url)
             request.cachePolicy = .useProtocolCachePolicy
             runtime.webView.load(request)
+        } else {
+            let canBack = runtime.webView.canGoBack
+            let canFwd = runtime.webView.canGoForward
+            if tab.canGoBack != canBack || tab.canGoForward != canFwd {
+                let targetID = tab.id
+                Task { @MainActor in
+                    viewModel.handleWebViewHistoryFlags(tabID: targetID, canGoBack: canBack, canGoForward: canFwd)
+                }
+            }
         }
+    }
+}
+
+struct PopupWebViewRepresentable: UIViewRepresentable {
+    let webView: WKWebView
+
+    func makeUIView(context: Context) -> WebViewHostContainer {
+        WebViewHostContainer()
+    }
+
+    func updateUIView(_ uiView: WebViewHostContainer, context: Context) {
+        uiView.display(webView: webView)
     }
 }

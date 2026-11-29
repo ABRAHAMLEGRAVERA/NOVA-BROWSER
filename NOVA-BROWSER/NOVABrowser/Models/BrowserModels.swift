@@ -103,17 +103,11 @@ struct BrowserTab: Identifiable, Codable, Equatable {
     var translatedLanguageName: String?
     var isTranslating: Bool
     var pendingCredentialSave: PendingCredentialSave?
+    var openerTabID: UUID?
+    var isPopupWindow: Bool
+    var hasCommittedPage: Bool
+    var blankPageSuspected: Bool
     var lastAccessedAt: Date
-
-    // Runtime-only (never persisted)
-    /// Tab this one was opened from (links, popups). Closing this tab returns to the opener.
-    var openerTabID: UUID? = nil
-    /// Created by `window.open` and wired to its opener (OAuth / Identity popups).
-    var isPopupWindow: Bool = false
-    /// True once a page has actually been displayed in this tab.
-    var hasCommittedPage: Bool = false
-    /// The page finished loading but rendered nothing: shows a recovery banner.
-    var blankPageSuspected: Bool = false
 
     init(
         id: UUID = UUID(),
@@ -134,6 +128,10 @@ struct BrowserTab: Identifiable, Codable, Equatable {
         translatedLanguageName: String? = nil,
         isTranslating: Bool = false,
         pendingCredentialSave: PendingCredentialSave? = nil,
+        openerTabID: UUID? = nil,
+        isPopupWindow: Bool = false,
+        hasCommittedPage: Bool = false,
+        blankPageSuspected: Bool = false,
         lastAccessedAt: Date = Date()
     ) {
         self.id = id
@@ -154,6 +152,10 @@ struct BrowserTab: Identifiable, Codable, Equatable {
         self.translatedLanguageName = translatedLanguageName
         self.isTranslating = isTranslating
         self.pendingCredentialSave = pendingCredentialSave
+        self.openerTabID = openerTabID
+        self.isPopupWindow = isPopupWindow
+        self.hasCommittedPage = hasCommittedPage
+        self.blankPageSuspected = blankPageSuspected
         self.lastAccessedAt = lastAccessedAt
     }
 
@@ -168,6 +170,25 @@ struct BrowserTab: Identifiable, Codable, Equatable {
 
     var currentHost: String? {
         currentURL?.host?.lowercased()
+    }
+
+    /// Direct origin favicon without routing visited domains through third-party favicon trackers.
+    /// Private tabs return nil to avoid triggering network icon requests from the tab switcher.
+    var faviconURL: URL? {
+        guard !isIncognito,
+              let url = currentURL,
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = url.host,
+              !host.isEmpty else {
+            return nil
+        }
+        var comps = URLComponents()
+        comps.scheme = scheme
+        comps.host = host
+        comps.port = url.port
+        comps.path = "/favicon.ico"
+        return comps.url
     }
 
     enum CodingKeys: String, CodingKey {
@@ -195,6 +216,10 @@ struct BrowserTab: Identifiable, Codable, Equatable {
         translatedLanguageName = nil
         isTranslating = false
         pendingCredentialSave = nil
+        openerTabID = nil
+        isPopupWindow = false
+        hasCommittedPage = false
+        blankPageSuspected = false
     }
 
     func encode(to encoder: Encoder) throws {
@@ -290,7 +315,10 @@ struct BrowserSettings: Codable, Equatable {
     var forceDarkWebPages: Bool
     var videoPerformanceMode: Bool
     var autoSavePasswords: Bool
+    var upgradeHTTPToHTTPS: Bool
     var defaultTranslationLanguage: TranslationLanguage
+    var siteTranslationLanguages: [String: TranslationLanguage]
+    var hasSeenTranslationPrivacyNotice: Bool
     var whitelistedDomains: [String]
     var totalBlockedLifetime: Int
 
@@ -298,7 +326,8 @@ struct BrowserSettings: Codable, Equatable {
         case searchEngine, appearanceMode, homePageMode, customHomeURLString,
              defaultDesktopMode, restoreTabsOnLaunch, adBlockerEnabled,
              forceDarkWebPages, videoPerformanceMode, autoSavePasswords,
-             defaultTranslationLanguage, whitelistedDomains, totalBlockedLifetime
+             upgradeHTTPToHTTPS, defaultTranslationLanguage, siteTranslationLanguages,
+             hasSeenTranslationPrivacyNotice, whitelistedDomains, totalBlockedLifetime
     }
 
     init(
@@ -312,7 +341,10 @@ struct BrowserSettings: Codable, Equatable {
         forceDarkWebPages: Bool,
         videoPerformanceMode: Bool,
         autoSavePasswords: Bool,
+        upgradeHTTPToHTTPS: Bool = true,
         defaultTranslationLanguage: TranslationLanguage,
+        siteTranslationLanguages: [String: TranslationLanguage] = [:],
+        hasSeenTranslationPrivacyNotice: Bool = false,
         whitelistedDomains: [String],
         totalBlockedLifetime: Int
     ) {
@@ -326,7 +358,10 @@ struct BrowserSettings: Codable, Equatable {
         self.forceDarkWebPages = forceDarkWebPages
         self.videoPerformanceMode = videoPerformanceMode
         self.autoSavePasswords = autoSavePasswords
+        self.upgradeHTTPToHTTPS = upgradeHTTPToHTTPS
         self.defaultTranslationLanguage = defaultTranslationLanguage
+        self.siteTranslationLanguages = siteTranslationLanguages
+        self.hasSeenTranslationPrivacyNotice = hasSeenTranslationPrivacyNotice
         self.whitelistedDomains = whitelistedDomains
         self.totalBlockedLifetime = totalBlockedLifetime
     }
@@ -343,7 +378,10 @@ struct BrowserSettings: Codable, Equatable {
         forceDarkWebPages = (try? c.decode(Bool.self, forKey: .forceDarkWebPages)) ?? false
         videoPerformanceMode = (try? c.decode(Bool.self, forKey: .videoPerformanceMode)) ?? true
         autoSavePasswords = (try? c.decode(Bool.self, forKey: .autoSavePasswords)) ?? true
+        upgradeHTTPToHTTPS = (try? c.decode(Bool.self, forKey: .upgradeHTTPToHTTPS)) ?? true
         defaultTranslationLanguage = (try? c.decode(TranslationLanguage.self, forKey: .defaultTranslationLanguage)) ?? .spanish
+        siteTranslationLanguages = (try? c.decode([String: TranslationLanguage].self, forKey: .siteTranslationLanguages)) ?? [:]
+        hasSeenTranslationPrivacyNotice = (try? c.decode(Bool.self, forKey: .hasSeenTranslationPrivacyNotice)) ?? false
         whitelistedDomains = (try? c.decode([String].self, forKey: .whitelistedDomains)) ?? []
         totalBlockedLifetime = (try? c.decode(Int.self, forKey: .totalBlockedLifetime)) ?? 0
     }
@@ -359,7 +397,10 @@ struct BrowserSettings: Codable, Equatable {
         forceDarkWebPages: false,
         videoPerformanceMode: true,
         autoSavePasswords: true,
+        upgradeHTTPToHTTPS: true,
         defaultTranslationLanguage: .spanish,
+        siteTranslationLanguages: [:],
+        hasSeenTranslationPrivacyNotice: false,
         whitelistedDomains: [],
         totalBlockedLifetime: 0
     )

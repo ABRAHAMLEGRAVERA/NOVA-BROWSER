@@ -14,6 +14,29 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertTrue(googleSearchURL?.query?.contains("swift%20wkwebview%20ipad") == true)
     }
 
+    func testBrowserIdentityIsHonestAndOmitsMobileTokenAndSpoofing() {
+        let appUA = BrowserIdentity.applicationNameForUserAgent
+        XCTAssertTrue(appUA.contains("Safari/605.1.15"))
+        XCTAssertTrue(appUA.contains("Version/"))
+        XCTAssertFalse(appUA.contains("CriOS"))
+        XCTAssertFalse(appUA.contains("Mobile/"))
+        XCTAssertFalse(appUA.contains("17.4"))
+
+        XCTAssertFalse(BrowserIdentity.desktopUserAgent.contains("CriOS"))
+        XCTAssertFalse(BrowserIdentity.downloadUserAgent.contains("CriOS"))
+        XCTAssertTrue(BrowserIdentity.isAuthenticationHost("accounts.google.com"))
+        XCTAssertTrue(BrowserIdentity.isAuthenticationHost("drive.google.com"))
+        XCTAssertFalse(BrowserIdentity.isAuthenticationHost("doubleclick.net"))
+
+        let rejected = URL(string: "https://accounts.google.com/v3/signin/rejected?error=disallowed_useragent")
+        XCTAssertTrue(BrowserIdentity.looksLikeEmbeddedSignInRejection(rejected))
+        XCTAssertFalse(BrowserIdentity.looksLikeEmbeddedSignInRejection(URL(string: "https://www.google.com/search?q=swift")))
+
+        XCTAssertEqual(BrowserIdentity.registrableDomain(of: "news.bbc.co.uk"), "bbc.co.uk")
+        XCTAssertEqual(BrowserIdentity.registrableDomain(of: "sub.tienda.com.mx"), "tienda.com.mx")
+        XCTAssertEqual(BrowserIdentity.registrableDomain(of: "ads.example.com"), "example.com")
+    }
+
     func testBrowserSettingsDecodesLegacySearchEngineSafely() throws {
         let legacyJSON = """
         {
@@ -27,9 +50,11 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertTrue(decoded.videoPerformanceMode)
         XCTAssertTrue(decoded.autoSavePasswords)
         XCTAssertEqual(decoded.defaultTranslationLanguage, .spanish)
+        XCTAssertFalse(decoded.hasSeenTranslationPrivacyNotice)
+        XCTAssertTrue(decoded.siteTranslationLanguages.isEmpty)
     }
 
-    func testFilterListParserProtectsYouTubeAndParsesEasyList() throws {
+    func testFilterListParserProtectsYouTubeAndEssentialServices() throws {
         let sampleEasyList = """
         ! Comment line
         [Adblock Plus 2.0]
@@ -52,6 +77,32 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertTrue(FilterListParser.isProtectedVideoDomain("voe.sx"))
         XCTAssertTrue(FilterListParser.isProtectedVideoDomain("mp4upload.com"))
         XCTAssertTrue(FilterListParser.isProtectedVideoDomain("vz-123.b-cdn.net"))
+
+        let safeguards = FilterListParser.essentialServiceSafeguards()
+        XCTAssertFalse(safeguards.isEmpty)
+        for rule in safeguards {
+            XCTAssertEqual(rule.action.type, "ignore-previous-rules")
+            XCTAssertFalse(rule.trigger.urlFilter.contains("|"))
+        }
+        let filters = safeguards.map(\.trigger.urlFilter)
+        XCTAssertTrue(filters.contains { $0.contains("drive\\.google\\.com") })
+        XCTAssertTrue(filters.contains { $0.contains("accounts\\.google\\.com") })
+        XCTAssertTrue(filters.contains { $0.contains("gstatic\\.com") })
+    }
+
+    func testAdBlockQuickFilterProtectsAuthAndMatchesRegistrableSuffix() {
+        let quick = AdBlockQuickFilter()
+        quick.update(
+            enabled: true,
+            upgradeHTTPToHTTPS: true,
+            whitelistedDomains: [],
+            blockedDomains: ["doubleclick.net", "badtracker.co.uk"]
+        )
+
+        XCTAssertTrue(quick.shouldBlockNavigationURL(URL(string: "https://stats.doubleclick.net/beacon")!, currentHost: "example.com", isMainFrame: false))
+        XCTAssertTrue(quick.shouldBlockNavigationURL(URL(string: "https://cdn.badtracker.co.uk/pixel")!, currentHost: "example.com", isMainFrame: false))
+        XCTAssertFalse(quick.shouldBlockNavigationURL(URL(string: "https://accounts.google.com/o/oauth2/v2/auth")!, currentHost: "example.com", isMainFrame: false))
+        XCTAssertFalse(quick.shouldBlockNavigationURL(URL(string: "https://drive.google.com/file/d/123")!, currentHost: nil, isMainFrame: true))
     }
 
     func testWhitelistAppendsIgnorePreviousRulesAtEnd() throws {
@@ -90,6 +141,50 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertEqual(loaded?.tabs.count, 1)
         XCTAssertEqual(loaded?.tabs.first?.id, normalTab.id)
         XCTAssertEqual(loaded?.activeTabID, normalTab.id)
+    }
+
+    @MainActor
+    func testViewModelSnapshotExcludesPopupsAndIncognitoAndSupportsTabsWorkflow() {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nova_vm_test_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = PersistenceStore(directory: tempDir)
+        let vm = BrowserViewModel(store: store, prepareAdBlocker: false)
+
+        let rootID = vm.activeTabID
+        vm.navigate(to: URL(string: "https://example.com")!, in: rootID)
+
+        vm.createNewTab(url: URL(string: "https://es.wikipedia.org"), isIncognito: false, select: true, openerTabID: rootID, isPopupWindow: false)
+        let secondNormalID = vm.activeTabID
+
+        vm.createNewTab(url: URL(string: "https://accounts.google.com"), isIncognito: false, select: true, openerTabID: secondNormalID, isPopupWindow: true)
+        vm.createNewTab(url: URL(string: "https://duckduckgo.com"), isIncognito: true, select: true)
+
+        vm.persistTabsSnapshot()
+        let saved = store.loadTabsSnapshot()
+        XCTAssertEqual(saved?.tabs.count, 2)
+        XCTAssertFalse(saved?.tabs.contains(where: { $0.isPopupWindow || $0.isIncognito }) == true)
+
+        // Closing normal child tab returns focus to openerTabID
+        vm.selectTab(secondNormalID)
+        vm.closeTab(secondNormalID)
+        XCTAssertEqual(vm.activeTabID, rootID)
+        XCTAssertEqual(vm.recentlyClosedTabs.count, 1)
+
+        // Reopen last closed normal tab
+        vm.reopenLastClosedTab()
+        XCTAssertEqual(vm.activeTab.urlString, "https://es.wikipedia.org")
+        XCTAssertTrue(vm.recentlyClosedTabs.isEmpty)
+
+        // Move tab order
+        let reopenedID = vm.activeTabID
+        vm.moveTab(reopenedID, before: rootID)
+        XCTAssertEqual(vm.tabs.first?.id, reopenedID)
+
+        // goBack when !canGoBack preserves current URL instead of destroying view
+        let currentURLBeforeBack = vm.activeTab.urlString
+        vm.goBack()
+        XCTAssertEqual(vm.activeTab.urlString, currentURLBeforeBack)
     }
 
     func testDownloadItemSegmentsPersistAcrossPause() throws {
@@ -143,62 +238,5 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertEqual(PageTranslatorService.lookupLocalCatalog("  Buy Now ", targetLanguageCode: "es"), "Comprar ahora")
         XCTAssertEqual(PageTranslatorService.lookupLocalCatalog("Accept All", targetLanguageCode: "es"), "Aceptar todo")
         XCTAssertNil(PageTranslatorService.lookupLocalCatalog("Add to Cart", targetLanguageCode: "en"))
-    }
-
-    func testBrowserIdentityIsHonestAndHelpersWork() {
-        XCTAssertFalse(BrowserIdentity.applicationNameForUserAgent.contains("CriOS"))
-        XCTAssertFalse(BrowserIdentity.desktopUserAgent.contains("CriOS"))
-        XCTAssertFalse(BrowserIdentity.downloadUserAgent.contains("CriOS"))
-        XCTAssertTrue(BrowserIdentity.isAuthenticationHost("accounts.google.com"))
-        XCTAssertTrue(BrowserIdentity.isAuthenticationHost("login.microsoftonline.com"))
-        XCTAssertFalse(BrowserIdentity.isAuthenticationHost("example.com"))
-        XCTAssertEqual(BrowserIdentity.registrableDomain(of: "ads.example.co.uk"), "example.co.uk")
-        XCTAssertEqual(BrowserIdentity.registrableDomain(of: "a.b.example.com"), "example.com")
-        XCTAssertTrue(BrowserIdentity.looksLikeEmbeddedSignInRejection(
-            URL(string: "https://accounts.google.com/signin/rejected?x=1")
-        ))
-        XCTAssertFalse(BrowserIdentity.looksLikeEmbeddedSignInRejection(
-            URL(string: "https://accounts.google.com/ServiceLogin")
-        ))
-    }
-
-    func testEssentialServiceSafeguardsComeBeforeWhitelistAndNeverBlockSignIn() throws {
-        let blocker = ContentBlockerRule(
-            trigger: .init(urlFilter: "^https?://accounts\\.google\\.com/", urlFilterIsCaseSensitive: nil, loadType: nil, resourceType: nil, ifDomain: nil, unlessDomain: nil),
-            action: .init(type: "block", selector: nil)
-        )
-        let built = try FilterListParser.buildFinalEncodedJSON(
-            baseRules: [blocker],
-            extraRules: [],
-            whitelistedDomains: ["ejemplo.com"]
-        )
-        let decoded = try JSONDecoder().decode([ContentBlockerRule].self, from: built.data)
-        let blockIndex = decoded.firstIndex { $0.action.type == "block" }
-        let safeguardIndex = decoded.lastIndex {
-            $0.action.type == "ignore-previous-rules" && $0.trigger.urlFilter.contains("accounts")
-        }
-        XCTAssertNotNil(blockIndex)
-        XCTAssertNotNil(safeguardIndex)
-        XCTAssertLessThan(blockIndex!, safeguardIndex!)
-        XCTAssertEqual(decoded.last?.trigger.ifDomain, ["*ejemplo.com"])
-    }
-
-    func testQuickFilterNeverBlocksAuthenticationHosts() {
-        let filter = AdBlockQuickFilter()
-        filter.update(enabled: true, whitelistedDomains: [], blockedDomains: ["google.com", "doubleclick.net"])
-        let login = URL(string: "https://accounts.google.com/o/oauth2/auth")!
-        XCTAssertFalse(filter.shouldBlockNavigationURL(login, currentHost: "example.com", isMainFrame: false))
-        XCTAssertFalse(filter.shouldBlockPopupURL(login, sourceHost: "example.com"))
-        let ad = URL(string: "https://ads.doubleclick.net/x")!
-        XCTAssertTrue(filter.shouldBlockNavigationURL(ad, currentHost: "example.com", isMainFrame: false))
-    }
-
-    func testPopupTabsAreNotPersisted() {
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nova_test_\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        var popup = BrowserTab(title: "Popup", urlString: "https://accounts.google.com")
-        popup.isPopupWindow = true
-        XCTAssertTrue(popup.isPopupWindow)
-        XCTAssertNil(popup.openerTabID)
     }
 }

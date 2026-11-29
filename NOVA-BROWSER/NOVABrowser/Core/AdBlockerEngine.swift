@@ -5,15 +5,23 @@ import CryptoKit
 final class AdBlockQuickFilter {
     private let lock = NSLock()
     private var enabled: Bool = true
+    private var upgradeHTTPToHTTPS: Bool = true
     private var whitelistedDomains: [String] = []
     private var blockedDomainSet: Set<String> = []
 
-    func update(enabled: Bool? = nil, whitelistedDomains: [String]? = nil, blockedDomains: Set<String>? = nil) {
+    func update(enabled: Bool? = nil, upgradeHTTPToHTTPS: Bool? = nil, whitelistedDomains: [String]? = nil, blockedDomains: Set<String>? = nil) {
         lock.lock()
         defer { lock.unlock() }
         if let enabled = enabled { self.enabled = enabled }
+        if let upgradeHTTPToHTTPS = upgradeHTTPToHTTPS { self.upgradeHTTPToHTTPS = upgradeHTTPToHTTPS }
         if let whitelistedDomains = whitelistedDomains { self.whitelistedDomains = whitelistedDomains }
         if let blockedDomains = blockedDomains { self.blockedDomainSet = blockedDomains }
+    }
+
+    func shouldUpgradeHTTPToHTTPS() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return upgradeHTTPToHTTPS
     }
 
     func appendBlockedDomains(_ domains: Set<String>) {
@@ -37,7 +45,7 @@ final class AdBlockQuickFilter {
             return false
         }
         guard let targetHost = url.host?.lowercased() else { return false }
-        if FilterListParser.isProtectedVideoDomain(targetHost) || BrowserIdentity.isAuthenticationHost(targetHost) {
+        if Self.isTrustedAuthDomain(targetHost) || FilterListParser.isProtectedVideoDomain(targetHost) {
             return false
         }
         return Self.matchesBlockedDomainSet(targetHost, domainSet: domainSet)
@@ -55,9 +63,10 @@ final class AdBlockQuickFilter {
             return false
         }
         guard let url = url, let host = url.host?.lowercased() else {
+            // Allow blank popups opened by OAuth flows (e.g. Sign in with Google) that populate location asynchronously
             return false
         }
-        if FilterListParser.isProtectedVideoDomain(host) || BrowserIdentity.isAuthenticationHost(host) {
+        if Self.isTrustedAuthDomain(host) || FilterListParser.isProtectedVideoDomain(host) {
             return false
         }
         if Self.matchesBlockedDomainSet(host, domainSet: domainSet) {
@@ -66,6 +75,10 @@ final class AdBlockQuickFilter {
         let lowerPath = url.absoluteString.lowercased()
         let adPathTokens = ["/popunder", "/adclick", "doubleclick.net", "popads.net", "propellerads"]
         return adPathTokens.contains { lowerPath.contains($0) }
+    }
+
+    static func isTrustedAuthDomain(_ host: String) -> Bool {
+        BrowserIdentity.isAuthenticationHost(host)
     }
 
     private static func isDomainWhitelisted(_ host: String?, whitelistedDomains: [String]) -> Bool {
@@ -79,18 +92,26 @@ final class AdBlockQuickFilter {
 
     private static func matchesBlockedDomainSet(_ host: String, domainSet: Set<String>) -> Bool {
         let clean = URLResolver.normalizeDomainString(host)
+        guard !clean.isEmpty else { return false }
         if domainSet.contains(clean) {
             return true
         }
-        // Walk up the labels ("a.b.ads.example.co.uk" -> "b.ads.example.co.uk" -> ... -> "example.co.uk"),
-        // never matching a bare public suffix such as "co.uk".
         let registrable = BrowserIdentity.registrableDomain(of: clean)
-        var candidate = clean
-        while candidate.count > registrable.count, let dot = candidate.firstIndex(of: ".") {
-            candidate = String(candidate[candidate.index(after: dot)...])
-            if domainSet.contains(candidate) { return true }
+        var current = clean
+        while let dotIndex = current.firstIndex(of: ".") {
+            let parent = String(current[current.index(after: dotIndex)...])
+            if parent.count < registrable.count {
+                break
+            }
+            if domainSet.contains(parent) {
+                return true
+            }
+            if parent == registrable {
+                break
+            }
+            current = parent
         }
-        return domainSet.contains(registrable)
+        return false
     }
 }
 
@@ -127,8 +148,8 @@ final class AdBlockerEngine: ObservableObject {
         loadCachedRemoteRules()
     }
 
-    func prepareInitialRules(enabled: Bool, whitelistedDomains: [String]) {
-        quickFilter.update(enabled: enabled, whitelistedDomains: whitelistedDomains, blockedDomains: blockedDomainSet)
+    func prepareInitialRules(enabled: Bool, upgradeHTTPToHTTPS: Bool = true, whitelistedDomains: [String]) {
+        quickFilter.update(enabled: enabled, upgradeHTTPToHTTPS: upgradeHTTPToHTTPS, whitelistedDomains: whitelistedDomains, blockedDomains: blockedDomainSet)
         guard enabled else {
             compiledRuleList = nil
             status = .disabled

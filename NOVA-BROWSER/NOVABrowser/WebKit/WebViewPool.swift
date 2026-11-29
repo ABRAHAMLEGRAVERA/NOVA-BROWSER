@@ -25,9 +25,6 @@ final class WebTabRuntime {
     let coordinator: WebViewCoordinator
     var lastUsedAt: Date
     var hasLoadedInitialURL: Bool = false
-    var restoredFromSavedState: Bool = false
-    var isPopup: Bool = false
-    var crashRecoveryCount: Int = 0
 
     init(
         tabID: UUID,
@@ -59,20 +56,30 @@ final class WebViewPool {
     static let maxLiveWebViewsForiPadAir2 = 4
 
     private var runtimes: [UUID: WebTabRuntime] = [:]
+    private var inMemoryInteractionStates: [UUID: Any] = [:]
+    private var lastActiveTabID: UUID?
     private let sharedNormalProcessPool = WKProcessPool()
     private var incognitoDataStore: WKWebsiteDataStore = .nonPersistent()
     private var memoryWarningObserver: NSObjectProtocol?
-    // Keep the currently selected page alive during memory-pressure pruning.
-    private var selectedRuntimeID: UUID?
+
+    private let statesDirectory: URL
+    private let diskQueue = DispatchQueue(label: "com.novabrowser.tabStates", qos: .utility)
 
     init() {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        self.statesDirectory = caches.appendingPathComponent("NOVABrowser/TabStates", isDirectory: true)
+        try? FileManager.default.createDirectory(at: statesDirectory, withIntermediateDirectories: true)
+
         memoryWarningObserver = NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.evictBackgroundWebViews(keepingActiveID: self?.selectedRuntimeID)
+                guard let self = self else { return }
+                // Never destroy the active tab on low memory; save and evict only background tabs
+                self.evictBackgroundWebViews(keepingActiveID: self.lastActiveTabID)
             }
         }
     }
@@ -87,10 +94,16 @@ final class WebViewPool {
         runtimes[tabID]
     }
 
-    /// Any live web view (the selected one first). Used to resume WebKit downloads after a relaunch.
     func anyLiveWebView() -> WKWebView? {
-        if let id = selectedRuntimeID, let selected = runtimes[id] { return selected.webView }
-        return runtimes.values.first?.webView
+        if let activeID = lastActiveTabID, let activeRuntime = runtimes[activeID] {
+            return activeRuntime.webView
+        }
+        return runtimes.values.sorted(by: { $0.lastUsedAt > $1.lastUsedAt }).first?.webView
+    }
+
+    func markActiveTab(_ tabID: UUID) {
+        lastActiveTabID = tabID
+        runtimes[tabID]?.lastUsedAt = Date()
     }
 
     func getOrCreateRuntime(
@@ -102,9 +115,11 @@ final class WebViewPool {
         videoPerformanceMode: Bool,
         coordinatorFactory: (UUID) -> WebViewCoordinator
     ) -> WebTabRuntime {
-        selectedRuntimeID = tab.id
+        lastActiveTabID = tab.id
+
         if let existing = runtimes[tab.id] {
             existing.lastUsedAt = Date()
+            existing.coordinator.setDesktopMode(tab.isDesktopMode)
             return existing
         }
 
@@ -119,13 +134,12 @@ final class WebViewPool {
             config.processPool = sharedNormalProcessPool
         }
 
-        // Identify as what NOVA really is (WebKit on this iPadOS release). See BrowserIdentity for the rationale.
         config.applicationNameForUserAgent = BrowserIdentity.applicationNameForUserAgent
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
         config.allowsAirPlayForMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
-        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
         if #available(iOS 15.4, *) {
             config.preferences.isElementFullscreenEnabled = true
         }
@@ -136,11 +150,13 @@ final class WebViewPool {
         config.defaultWebpagePreferences = webpagePrefs
 
         let coordinator = coordinatorFactory(tab.id)
+        coordinator.setDesktopMode(tab.isDesktopMode)
         let weakHandler = WeakScriptMessageHandler(delegate: coordinator)
         let userContent = WKUserContentController()
         userContent.add(weakHandler, name: "novaTracker")
         userContent.add(weakHandler, name: "novaVideo")
         userContent.add(weakHandler, name: "novaPageEvent")
+        userContent.add(weakHandler, name: "novaBlobDownload")
         userContent.addUserScript(Self.makeVideoAndFullscreenEarlyScript())
         userContent.addUserScript(Self.makeShieldAndVideoEndScript(
             forceDarkWebPages: forceDarkWebPages,
@@ -159,7 +175,6 @@ final class WebViewPool {
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsLinkPreview = true
         webView.scrollView.contentInsetAdjustmentBehavior = .never
-        // Opaque rendering eliminates full-screen alpha-blending overhead on iPad Air 2 A8X GPU
         webView.isOpaque = true
         webView.backgroundColor = .systemBackground
         webView.scrollView.backgroundColor = .systemBackground
@@ -173,45 +188,65 @@ final class WebViewPool {
             webView: webView,
             coordinator: coordinator
         )
-        // Restore back/forward list, scroll position and form state of a tab whose WebView was
-        // reclaimed (memory pressure / background trim / relaunch) instead of reloading from scratch.
-        if let state = loadSavedInteractionState(for: tab.id, isIncognito: tab.isIncognito) {
-            webView.interactionState = state
-            runtime.hasLoadedInitialURL = true
-            runtime.restoredFromSavedState = true
+
+        if !tab.isStartPage, let savedState = loadSavedInteractionState(for: tab.id, isIncognito: tab.isIncognito) {
+            webView.interactionState = savedState
+            if webView.url != nil || webView.backForwardList.currentItem != nil {
+                runtime.hasLoadedInitialURL = true
+            }
         }
+
         runtimes[tab.id] = runtime
         return runtime
     }
 
-    /// Registers a WebView that WebKit created for `window.open` (OAuth / Identity popups).
-    /// The WebView MUST have been created with the configuration WebKit handed us so that
-    /// `window.opener`, `postMessage` and shared sessions keep working.
     func adoptPopupRuntime(
         tabID: UUID,
         isIncognito: Bool,
+        isDesktopMode: Bool,
         webView: WKWebView,
-        coordinator: WebViewCoordinator
-    ) {
+        adBlockerRuleList: WKContentRuleList?,
+        adBlockerEnabled: Bool,
+        isWhitelisted: Bool,
+        forceDarkWebPages: Bool,
+        videoPerformanceMode: Bool,
+        coordinatorFactory: (UUID) -> WebViewCoordinator
+    ) -> WebTabRuntime {
+        lastActiveTabID = tabID
         evictIfNeeded(excluding: tabID)
-        webView.allowsBackForwardNavigationGestures = true
-        webView.scrollView.contentInsetAdjustmentBehavior = .never
-        webView.isOpaque = true
-        webView.backgroundColor = .systemBackground
-        webView.scrollView.backgroundColor = .systemBackground
+
+        let coordinator = coordinatorFactory(tabID)
+        coordinator.setDesktopMode(isDesktopMode)
+        let weakHandler = WeakScriptMessageHandler(delegate: coordinator)
+        let userContent = webView.configuration.userContentController
+        userContent.removeAllScriptMessageHandlers()
+        userContent.add(weakHandler, name: "novaTracker")
+        userContent.add(weakHandler, name: "novaVideo")
+        userContent.add(weakHandler, name: "novaPageEvent")
+        userContent.add(weakHandler, name: "novaBlobDownload")
+        userContent.addUserScript(Self.makeVideoAndFullscreenEarlyScript())
+        userContent.addUserScript(Self.makeShieldAndVideoEndScript(
+            forceDarkWebPages: forceDarkWebPages,
+            videoPerformanceMode: videoPerformanceMode
+        ))
+        userContent.removeAllContentRuleLists()
+        if adBlockerEnabled, !isWhitelisted, let ruleList = adBlockerRuleList {
+            userContent.add(ruleList)
+        }
+
         webView.navigationDelegate = coordinator
         webView.uiDelegate = coordinator
         coordinator.attachObservers(to: webView)
+
         let runtime = WebTabRuntime(
             tabID: tabID,
             isIncognito: isIncognito,
             webView: webView,
             coordinator: coordinator
         )
-        runtime.hasLoadedInitialURL = true
-        runtime.isPopup = true
+        runtime.hasLoadedInitialURL = (webView.url != nil)
         runtimes[tabID] = runtime
-        selectedRuntimeID = tabID
+        return runtime
     }
 
     func applyForceDarkMode(_ enabled: Bool) {
@@ -257,35 +292,128 @@ final class WebViewPool {
             runtime.tearDown()
         }
         discardSavedInteractionState(for: tabID)
+        TabSnapshotStore.shared.remove(for: tabID)
+        if lastActiveTabID == tabID {
+            lastActiveTabID = nil
+        }
         if remainingIncognitoCount == 0 {
             incognitoDataStore = .nonPersistent()
         }
     }
 
     func removeAllRuntimes() {
-        for (id, runtime) in runtimes {
+        for (_, runtime) in runtimes {
             runtime.tearDown()
-            discardSavedInteractionState(for: id)
         }
         runtimes.removeAll()
-        clearAllSavedInteractionStates()
+        lastActiveTabID = nil
+        discardAllSavedStates()
+        TabSnapshotStore.shared.removeAll()
         incognitoDataStore = .nonPersistent()
     }
 
-    /// Frees the WebView of a tab but first stores everything needed to bring it back exactly as it was.
-    private func reclaim(_ runtime: WebTabRuntime) {
-        storeInteractionState(of: runtime)
-        runtime.tearDown()
-        runtimes.removeValue(forKey: runtime.tabID)
+    // MARK: - Snapshots & InteractionState Persistence
+
+    func captureThumbnail(for tabID: UUID, isIncognito: Bool, completion: (() -> Void)? = nil) {
+        guard let runtime = runtimes[tabID] else {
+            completion?()
+            return
+        }
+        TabSnapshotStore.shared.capture(
+            webView: runtime.webView,
+            tabID: tabID,
+            isIncognito: isIncognito,
+            completion: completion
+        )
     }
 
-    func evictBackgroundWebViews(keepingActiveID activeID: UUID?, alsoKeep extraIDs: Set<UUID> = []) {
+    func storeInteractionState(for tabID: UUID, isIncognito: Bool) {
+        guard let runtime = runtimes[tabID],
+              let state = runtime.webView.interactionState else {
+            return
+        }
+        inMemoryInteractionStates[tabID] = state
+        guard !isIncognito else { return }
+        writeInteractionStateToDisk(state, tabID: tabID)
+    }
+
+    func persistInteractionStatesOfLiveTabs(_ tabs: [BrowserTab]) {
+        for tab in tabs where !tab.isStartPage {
+            storeInteractionState(for: tab.id, isIncognito: tab.isIncognito)
+        }
+    }
+
+    func loadSavedInteractionState(for tabID: UUID, isIncognito: Bool) -> Any? {
+        if let cached = inMemoryInteractionStates[tabID] {
+            return cached
+        }
+        guard !isIncognito else { return nil }
+        let fileURL = stateFileURL(for: tabID)
+        if let data = try? Data(contentsOf: fileURL) {
+            inMemoryInteractionStates[tabID] = data
+            return data
+        }
+        return nil
+    }
+
+    func discardSavedInteractionState(for tabID: UUID) {
+        inMemoryInteractionStates.removeValue(forKey: tabID)
+        let fileURL = stateFileURL(for: tabID)
+        diskQueue.async {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+    }
+
+    func discardAllSavedStates() {
+        inMemoryInteractionStates.removeAll()
+        let dir = statesDirectory
+        diskQueue.async {
+            if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for file in files {
+                    try? FileManager.default.removeItem(at: file)
+                }
+            }
+        }
+    }
+
+    func pruneSavedStates(keeping validTabIDs: Set<UUID>) {
+        inMemoryInteractionStates = inMemoryInteractionStates.filter { validTabIDs.contains($0.key) }
+        let dir = statesDirectory
+        diskQueue.async {
+            guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+                return
+            }
+            for file in files {
+                let stem = file.deletingPathExtension().lastPathComponent
+                if let uuid = UUID(uuidString: stem), !validTabIDs.contains(uuid) {
+                    try? FileManager.default.removeItem(at: file)
+                }
+            }
+        }
+    }
+
+    nonisolated func savedTabStatesDiskBytes() -> Int64 {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = caches.appendingPathComponent("NOVABrowser/TabStates", isDirectory: true)
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey]) else {
+            return 0
+        }
+        return files.reduce(0) { sum, url in
+            let vals = try? url.resourceValues(forKeys: [.fileSizeKey])
+            return sum + Int64(vals?.fileSize ?? 0)
+        }
+    }
+
+    func evictBackgroundWebViews(keepingActiveID activeID: UUID?) {
         let candidates = runtimes.values
-            .filter { $0.tabID != activeID && !extraIDs.contains($0.tabID) }
+            .filter { $0.tabID != activeID }
             .sorted { $0.lastUsedAt < $1.lastUsedAt }
 
         for candidate in candidates {
-            reclaim(candidate)
+            storeInteractionState(for: candidate.tabID, isIncognito: candidate.isIncognito)
+            candidate.tearDown()
+            runtimes.removeValue(forKey: candidate.tabID)
         }
     }
 
@@ -295,97 +423,92 @@ final class WebViewPool {
                 .filter { $0.tabID != activeID }
                 .min { $0.lastUsedAt < $1.lastUsedAt }
             guard let victim = oldest else { break }
-            reclaim(victim)
+            storeInteractionState(for: victim.tabID, isIncognito: victim.isIncognito)
+            victim.tearDown()
+            runtimes.removeValue(forKey: victim.tabID)
         }
     }
 
-    /// Entering the background: the selected tab (and the most recently used other tab) stay alive so a quick
-    /// app switch never reloads anything. Older tabs are reclaimed with their state saved.
-    func trimMemoryForBackground(keepingActiveVideoTabID activeVideoTabID: UUID?) {
-        let keepID = activeVideoTabID ?? selectedRuntimeID
-        selectedRuntimeID = keepID
-        let mostRecentOther = runtimes.values
-            .filter { $0.tabID != keepID }
-            .max { $0.lastUsedAt < $1.lastUsedAt }?
-            .tabID
-        evictBackgroundWebViews(keepingActiveID: keepID, alsoKeep: mostRecentOther.map { [$0] } ?? [])
-    }
+    func trimMemoryForBackground(keepingActiveTabID activeID: UUID?, mruTabID: UUID? = nil) {
+        var keepSet = Set<UUID>()
+        if let activeID = activeID {
+            keepSet.insert(activeID)
+        }
+        if let mruTabID = mruTabID {
+            keepSet.insert(mruTabID)
+        }
+        let candidates = runtimes.values
+            .filter { !keepSet.contains($0.tabID) }
+            .sorted { $0.lastUsedAt < $1.lastUsedAt }
 
-    // MARK: - Interaction state (back/forward list, scroll, form state)
-
-    private var savedInteractionStates: [UUID: Data] = [:]
-
-    private static var stateDirectory: URL = {
-        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let dir = base.appendingPathComponent("NOVABrowser/TabStates", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir
-    }()
-
-    private func stateFileURL(for tabID: UUID) -> URL {
-        Self.stateDirectory.appendingPathComponent("\(tabID.uuidString).state")
-    }
-
-    private func storeInteractionState(of runtime: WebTabRuntime) {
-        guard runtime.webView.url != nil,
-              let data = runtime.webView.interactionState as? Data,
-              !data.isEmpty else { return }
-        savedInteractionStates[runtime.tabID] = data
-        // Private tabs never touch the disk.
-        if !runtime.isIncognito {
-            try? data.write(to: stateFileURL(for: runtime.tabID), options: .atomic)
+        for candidate in candidates {
+            storeInteractionState(for: candidate.tabID, isIncognito: candidate.isIncognito)
+            candidate.tearDown()
+            runtimes.removeValue(forKey: candidate.tabID)
         }
     }
 
-    /// Snapshot every live normal tab to disk (called when the app leaves the foreground).
-    func persistInteractionStatesOfLiveTabs() {
-        for runtime in runtimes.values where !runtime.isPopup {
-            storeInteractionState(of: runtime)
+    private func writeInteractionStateToDisk(_ state: Any, tabID: UUID) {
+        let dest = stateFileURL(for: tabID)
+        if let rawData = state as? Data {
+            diskQueue.async {
+                try? rawData.write(to: dest, options: .atomic)
+            }
+            return
         }
-    }
-
-    private func loadSavedInteractionState(for tabID: UUID, isIncognito: Bool) -> Data? {
-        if let data = savedInteractionStates[tabID] { return data }
-        guard !isIncognito,
-              let data = try? Data(contentsOf: stateFileURL(for: tabID)),
-              !data.isEmpty else { return nil }
-        return data
-    }
-
-    private func discardSavedInteractionState(for tabID: UUID) {
-        savedInteractionStates.removeValue(forKey: tabID)
-        try? FileManager.default.removeItem(at: stateFileURL(for: tabID))
-    }
-
-    /// Privacy: forget every saved page state (used by "clear browsing data").
-    func discardAllSavedStates() {
-        clearAllSavedInteractionStates()
-    }
-
-    private func clearAllSavedInteractionStates() {
-        savedInteractionStates.removeAll()
-        if let files = try? FileManager.default.contentsOfDirectory(at: Self.stateDirectory, includingPropertiesForKeys: nil) {
-            for file in files { try? FileManager.default.removeItem(at: file) }
-        }
-    }
-
-    /// Removes state files of tabs that no longer exist (call after restoring the tab list at launch).
-    func pruneSavedStates(keeping liveTabIDs: Set<UUID>) {
-        guard let files = try? FileManager.default.contentsOfDirectory(at: Self.stateDirectory, includingPropertiesForKeys: nil) else { return }
-        for file in files {
-            let name = file.deletingPathExtension().lastPathComponent
-            if let id = UUID(uuidString: name), !liveTabIDs.contains(id) {
-                try? FileManager.default.removeItem(at: file)
+        if PropertyListSerialization.propertyList(state, isValidFor: .binary),
+           let plistData = try? PropertyListSerialization.data(fromPropertyList: state, format: .binary, options: 0) {
+            diskQueue.async {
+                try? plistData.write(to: dest, options: .atomic)
             }
         }
     }
+
+    private func stateFileURL(for tabID: UUID) -> URL {
+        statesDirectory.appendingPathComponent("\(tabID.uuidString).state")
+    }
+
+    // MARK: - UserScripts
 
     private static func makeVideoAndFullscreenEarlyScript() -> WKUserScript {
         let js = """
         (function() {
             if (window.__novaVideoEarly) return;
             window.__novaVideoEarly = true;
+
+            try {
+                if (typeof Object.hasOwn !== 'function') {
+                    Object.hasOwn = function(obj, prop) {
+                        return obj != null && Object.prototype.hasOwnProperty.call(Object(obj), prop);
+                    };
+                }
+                function atPolyfill(n) {
+                    n = Math.trunc(n) || 0;
+                    if (n < 0) n += this.length;
+                    if (n < 0 || n >= this.length) return undefined;
+                    return this[n];
+                }
+                if (!Array.prototype.at) {
+                    Object.defineProperty(Array.prototype, 'at', { value: atPolyfill, configurable: true, writable: true });
+                }
+                if (!String.prototype.at) {
+                    Object.defineProperty(String.prototype, 'at', { value: atPolyfill, configurable: true, writable: true });
+                }
+                if (typeof window.structuredClone !== 'function') {
+                    window.structuredClone = function(val) {
+                        return val === undefined ? undefined : JSON.parse(JSON.stringify(val));
+                    };
+                }
+                if (window.crypto && typeof window.crypto.randomUUID !== 'function') {
+                    window.crypto.randomUUID = function() {
+                        return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
+                            var r = (Math.random() * 16) | 0;
+                            var v = c === 'x' ? r : (r & 0x3) | 0x8;
+                            return v.toString(16);
+                        });
+                    };
+                }
+            } catch (e) {}
 
             try {
                 if (typeof Document !== 'undefined') {
@@ -434,8 +557,6 @@ final class WebViewPool {
             var origReqFS = Element.prototype.requestFullscreen || Element.prototype.webkitRequestFullscreen;
             function novaEnterFullscreen() {
                 var target = this;
-                // Prefer native container fullscreen first (iOS 15.4+ isElementFullscreenEnabled) so custom HTML5
-                // players (JWPlayer, Video.js, Plyr, anime embeds) preserve their custom controls and HTML subtitles.
                 if (target && target.tagName !== 'VIDEO' && typeof origReqFS === 'function') {
                     try {
                         var res = origReqFS.apply(target, arguments);
@@ -517,6 +638,24 @@ final class WebViewPool {
                 return false;
             };
 
+            window.__novaRecoverActiveVideo = function() {
+                try {
+                    var v = findBestVideo(document);
+                    if (!v) return false;
+                    v.playsInline = true;
+                    if (v.readyState === 0 && typeof v.load === 'function') {
+                        v.load();
+                    }
+                    if (v.paused && !v.ended && typeof v.play === 'function') {
+                        var p = v.play();
+                        if (p && typeof p.catch === 'function') p.catch(function() {});
+                    }
+                    return true;
+                } catch (e) {
+                    return false;
+                }
+            };
+
             window.addEventListener('orientationchange', function() {
                 setTimeout(function() {
                     try {
@@ -541,7 +680,6 @@ final class WebViewPool {
             window.__novaShieldInjected = true;
 
             var isTopFrame = (window.top === window.self);
-            // Skip tracking/widget iframes on heavy sites (Amazon, etc.) so page & image loading never slows down
             if (!isTopFrame && !document.querySelector('video')) {
                 document.addEventListener('loadedmetadata', function() {
                     try {
@@ -589,8 +727,10 @@ final class WebViewPool {
                 } catch (e) {}
             }
 
-            // Keep YouTube lightweight without interfering with responsive layout transitions
-            if (\(perfFlag) && (location.hostname || '').toLowerCase().indexOf('youtube.com') !== -1) {
+            var host = (location.hostname || '').toLowerCase();
+            var isYouTube = (host === 'www.youtube.com' || host === 'm.youtube.com' || host === 'youtube.com') && isTopFrame;
+
+            if (\(perfFlag) && isYouTube) {
                 var style = document.createElement('style');
                 style.id = 'nova-perf-css';
                 style.textContent = [
@@ -604,14 +744,30 @@ final class WebViewPool {
                 (document.head || document.documentElement).appendChild(style);
             }
 
-            var host = (location.hostname || '').toLowerCase();
-            var isYouTube = (host === 'www.youtube.com' || host === 'm.youtube.com' || host === 'youtube.com') && (window.top === window.self);
+            function keepShortsControlsVisible() {
+                if (!isYouTube) return;
+                var path = (location.pathname || '/').toLowerCase();
+                if (path.indexOf('/shorts') !== 0) return;
+                try {
+                    var players = document.querySelectorAll('ytd-shorts .html5-video-player, ytm-shorts-player, #shorts-player, .html5-video-player.ytp-autohide');
+                    for (var i = 0; i < players.length; i++) {
+                        players[i].classList.remove('ytp-autohide');
+                    }
+                    var closeBtns = document.querySelectorAll('ytd-engagement-panel-title-header-renderer #visibility-button, ytm-engagement-panel-title-header-renderer button, ytd-engagement-panel-section-list-renderer button[aria-label*="Cerrar"], ytd-engagement-panel-section-list-renderer button[aria-label*="Close"]');
+                    for (var j = 0; j < closeBtns.length; j++) {
+                        closeBtns[j].style.setProperty('visibility', 'visible', 'important');
+                        closeBtns[j].style.setProperty('opacity', '1', 'important');
+                        closeBtns[j].style.setProperty('pointer-events', 'auto', 'important');
+                    }
+                } catch (e) {}
+            }
 
             function optimizeShortsPlayback() {
                 if (!isYouTube) return;
                 var path = (location.pathname || '/').toLowerCase();
                 if (path.indexOf('/shorts') !== 0) return;
                 try {
+                    keepShortsControlsVisible();
                     var videos = document.querySelectorAll('video');
                     var vh = window.innerHeight || 768;
                     var vw = window.innerWidth || 1024;
@@ -630,18 +786,31 @@ final class WebViewPool {
                         }
                     }
 
-                    // Pause only completely off-screen preloaded Shorts videos so A8X hardware decoder focuses cleanly
+                    if (activeVideo) {
+                        activeVideo.playsInline = true;
+                        if (activeVideo.readyState >= 2 && activeVideo.videoWidth === 0) {
+                            try {
+                                var t = activeVideo.currentTime;
+                                activeVideo.currentTime = t;
+                            } catch (e) {}
+                        }
+                    }
+
+                    // Pause off-screen Shorts videos so the A8X hardware decoder stays synchronized on the visible reel
                     for (var j = 0; j < videos.length; j++) {
                         var candidate = videos[j];
-                        if (candidate !== activeVideo && !candidate.paused) {
+                        if (candidate !== activeVideo) {
                             var cRect = candidate.getBoundingClientRect();
-                            if (cRect.bottom <= 0 || cRect.top >= vh) {
+                            var offScreen = cRect.bottom <= 0 || cRect.top >= vh;
+                            if (offScreen && !candidate.paused) {
                                 candidate.pause();
+                            }
+                            if (Math.abs(cRect.top) > vh * 1.8) {
+                                candidate.preload = 'metadata';
                             }
                         }
                     }
 
-                    // Skip sponsored Shorts automatically when they become active
                     if (activeVideo) {
                         var reel = activeVideo.closest('ytd-reel-video-renderer, ytm-reel-video-renderer, reel-video-renderer');
                         if (reel && reel.querySelector('ytd-ad-slot-renderer, ytm-ad-slot-renderer, ad-slot-renderer')) {
@@ -703,7 +872,6 @@ final class WebViewPool {
                     var ytStyle = document.createElement('style');
                     ytStyle.id = 'nova-yt-app-css';
                     ytStyle.textContent = [
-                        // Keep top bar clean: only 3-line menu + YouTube logo + search bar
                         'ytd-masthead #end, ytd-masthead #voice-search-button, ytd-masthead ytd-topbar-menu-button-renderer, ytd-masthead ytd-notification-topbar-button-renderer, ytd-masthead #avatar-btn {',
                         '  display: none !important;',
                         '}',
@@ -711,12 +879,10 @@ final class WebViewPool {
                         'ytm-mobile-topbar-renderer ytm-topbar-menu-button-renderer, ytm-mobile-topbar-renderer button[aria-label*="Cuenta"], ytm-mobile-topbar-renderer button[aria-label*="Account"] {',
                         '  display: none !important;',
                         '}',
-                        // Hide fixed mini-sidebar on desktop YouTube so iPad gains room
                         'html[data-nova-yt-bar="1"] ytd-mini-guide-renderer { display: none !important; }',
                         'html[data-nova-yt-bar="1"] ytd-page-manager { margin-left: 0 !important; padding-bottom: 52px !important; }',
                         'html[data-nova-yt-bar="1"] ytm-app { padding-bottom: 52px !important; }',
                         'html[data-nova-yt-bar="1"] ytm-pivot-bar-renderer { display: none !important; }',
-                        // SHORTS MODE: hide ONLY the top masthead bar (NEVER bare #header, because YouTube comments & menus use #header inside panels!)
                         'html[data-nova-yt-mode="shorts"], html[data-nova-yt-mode="shorts"] ytd-app { --ytd-masthead-height: 0px !important; --ytd-toolbar-height: 0px !important; }',
                         'html[data-nova-yt-mode="shorts"] ytd-app > #masthead-container, html[data-nova-yt-mode="shorts"] ytd-masthead#masthead, html[data-nova-yt-mode="shorts"] ytm-mobile-topbar-renderer.mobile-topbar-header {',
                         '  display: none !important; height: 0 !important; min-height: 0 !important;',
@@ -724,19 +890,15 @@ final class WebViewPool {
                         'html[data-nova-yt-mode="shorts"] ytd-page-manager, html[data-nova-yt-mode="shorts"] #page-manager {',
                         '  margin-top: 0 !important; padding-top: 0 !important; padding-bottom: 48px !important;',
                         '}',
-                        // Keep Shorts action buttons (3-dots quality/description), menus, bottom sheets, comments header and X close button visible above everything
+                        'html[data-nova-yt-mode="shorts"] .ytp-chrome-top, html[data-nova-yt-mode="shorts"] .ytp-chrome-top-buttons, html[data-nova-yt-mode="shorts"] ytd-reel-player-header-renderer, html[data-nova-yt-mode="shorts"] #menu-button {',
+                        '  opacity: 1 !important; visibility: visible !important; pointer-events: auto !important;',
+                        '}',
                         'ytd-engagement-panel-section-list-renderer, ytm-engagement-panel-section-list-renderer, ytd-popup-container, tp-yt-paper-dialog, tp-yt-iron-dropdown, ytd-menu-popup-renderer, ytm-bottom-sheet-renderer, .ytm-bottom-sheet-container, yt-sheet-view-model, .ytSheetViewModelHost {',
                         '  z-index: 3000 !important;',
                         '}',
                         'ytd-engagement-panel-title-header-renderer, ytd-engagement-panel-title-header-renderer #header, ytd-engagement-panel-title-header-renderer #visibility-button, ytm-engagement-panel-title-header-renderer {',
                         '  display: flex !important; visibility: visible !important; opacity: 1 !important;',
                         '}',
-                        // Shorts: YouTube auto-hides the player chrome (class ytp-autohide) until the video is paused.
-                        // Keep its own controls visible during playback; scoped to Shorts only, no controls are duplicated.
-                        'html[data-nova-yt-mode=\"shorts\"] .html5-video-player.ytp-autohide .ytp-chrome-bottom, html[data-nova-yt-mode=\"shorts\"] .html5-video-player.ytp-autohide .ytp-gradient-bottom {',
-                        '  opacity: 1 !important; visibility: visible !important;',
-                        '}',
-                        // Bottom app-like navigation bar (strictly below YouTube menus/sheets/popups)
                         '#nova-yt-bottom-bar {',
                         '  position: fixed; left: 0; right: 0; bottom: 0; z-index: 500;',
                         '  height: calc(48px + env(safe-area-inset-bottom));',
@@ -883,25 +1045,12 @@ final class WebViewPool {
                     } catch (e) {}
                 }
 
-                function keepShortsControlsVisible() {
-                    try {
-                        if ((location.pathname || '').toLowerCase().indexOf('/shorts') !== 0) return;
-                        var players = document.querySelectorAll('.html5-video-player.ytp-autohide');
-                        for (var i = 0; i < players.length; i++) {
-                            players[i].classList.remove('ytp-autohide');
-                        }
-                    } catch (e) {}
-                }
-
                 function attachScopedPlayerObserver() {
                     var player = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
                     if (!player || player === observedPlayer) return;
                     if (playerObserver) playerObserver.disconnect();
                     observedPlayer = player;
-                    playerObserver = new MutationObserver(function() {
-                        handleYouTubePlayerAds();
-                        keepShortsControlsVisible();
-                    });
+                    playerObserver = new MutationObserver(handleYouTubePlayerAds);
                     playerObserver.observe(player, {
                         attributes: true,
                         attributeFilter: ['class']
@@ -947,13 +1096,13 @@ final class WebViewPool {
                     attachScopedPlayerObserver();
                     sweepAdContainers(false);
                     if (isShorts) {
-                        setTimeout(optimizeShortsPlayback, 140);
+                        setTimeout(optimizeShortsPlayback, 120);
                     }
                 }
 
                 function onYouTubeRouteChange() {
                     syncYouTubeMode();
-                    setTimeout(reportVideoState, 280);
+                    setTimeout(reportVideoState, 260);
                 }
 
                 syncYouTubeMode();
@@ -980,7 +1129,7 @@ final class WebViewPool {
                 window.addEventListener('scroll', function() {
                     if ((location.pathname || '').toLowerCase().indexOf('/shorts') === 0) {
                         clearTimeout(window.__novaShortsScrollTimer);
-                        window.__novaShortsScrollTimer = setTimeout(optimizeShortsPlayback, 140);
+                        window.__novaShortsScrollTimer = setTimeout(optimizeShortsPlayback, 120);
                     }
                 }, { passive: true });
 
@@ -1004,7 +1153,144 @@ final class WebViewPool {
                 }
             }
 
-            // Password Manager Detection & Autofill
+            // Scoped blob: [download] link interceptor (chunked 512 KB streaming to Swift FileHandle, 150 MB safe limit)
+            function uint8ToBase64(bytes) {
+                var binary = '';
+                var chunk = 0x8000;
+                for (var i = 0; i < bytes.length; i += chunk) {
+                    var sub = bytes.subarray(i, Math.min(i + chunk, bytes.length));
+                    binary += String.fromCharCode.apply(null, sub);
+                }
+                return btoa(binary);
+            }
+
+            function streamBlobURL(blobURL, filename) {
+                var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.novaBlobDownload;
+                if (!handler) return;
+                var token = 'blob_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+                fetch(blobURL).then(function(resp) {
+                    return resp.blob();
+                }).then(function(blob) {
+                    var maxBytes = 150 * 1024 * 1024;
+                    handler.postMessage({
+                        action: 'start',
+                        token: token,
+                        filename: filename || 'archivo',
+                        url: blobURL,
+                        totalBytes: blob.size || 0
+                    });
+                    if ((blob.size || 0) > maxBytes) {
+                        return;
+                    }
+                    var chunkSize = 512 * 1024;
+                    var offset = 0;
+                    function pumpNext() {
+                        if (offset >= blob.size) {
+                            handler.postMessage({ action: 'finish', token: token });
+                            return;
+                        }
+                        var slice = blob.slice(offset, Math.min(offset + chunkSize, blob.size));
+                        offset += slice.size;
+                        var reader = new FileReader();
+                        reader.onload = function() {
+                            try {
+                                var bytes = new Uint8Array(reader.result);
+                                handler.postMessage({
+                                    action: 'chunk',
+                                    token: token,
+                                    base64: uint8ToBase64(bytes)
+                                });
+                                setTimeout(pumpNext, 0);
+                            } catch (err) {
+                                handler.postMessage({ action: 'error', token: token, message: String(err) });
+                            }
+                        };
+                        reader.onerror = function() {
+                            handler.postMessage({ action: 'error', token: token, message: 'No se pudo leer el bloque blob' });
+                        };
+                        reader.readAsArrayBuffer(slice);
+                    }
+                    pumpNext();
+                }).catch(function(err) {
+                    handler.postMessage({ action: 'error', token: token, message: String(err) });
+                });
+            }
+
+            document.addEventListener('click', function(e) {
+                var anchor = e.target && e.target.closest ? e.target.closest('a[href^="blob:"]') : null;
+                if (anchor && (anchor.hasAttribute('download') || (anchor.getAttribute('href') || '').indexOf('blob:') === 0)) {
+                    var href = anchor.getAttribute('href');
+                    if (href && href.indexOf('blob:') === 0) {
+                        e.preventDefault();
+                        streamBlobURL(href, anchor.getAttribute('download') || 'archivo');
+                        return;
+                    }
+                }
+            }, true);
+
+            window.__novaSubmitDriveDownloadIfPresent = function() {
+                try {
+                    var form = document.querySelector('#download-form, form[action*="download"]');
+                    if (form) {
+                        form.submit();
+                        return true;
+                    }
+                } catch (e) {}
+                return false;
+            };
+
+            // Layout & Viewport Diagnostics
+            window.__novaCollectDiagnostics = function() {
+                try {
+                    var docEl = document.documentElement;
+                    var body = document.body;
+                    var vv = window.visualViewport || {};
+                    var metaViewport = document.querySelector('meta[name="viewport"]');
+                    var bodyStyle = body ? window.getComputedStyle(body) : null;
+                    var docStyle = docEl ? window.getComputedStyle(docEl) : null;
+                    return JSON.stringify({
+                        url: location.href,
+                        userAgent: navigator.userAgent,
+                        innerWidth: window.innerWidth,
+                        innerHeight: window.innerHeight,
+                        clientWidth: docEl ? docEl.clientWidth : 0,
+                        scrollWidth: docEl ? docEl.scrollWidth : 0,
+                        visualViewport: {
+                            width: vv.width || null,
+                            height: vv.height || null,
+                            scale: vv.scale || null,
+                            offsetLeft: vv.offsetLeft || 0,
+                            offsetTop: vv.offsetTop || 0
+                        },
+                        metaViewport: metaViewport ? metaViewport.getAttribute('content') : null,
+                        docOverflowX: docStyle ? docStyle.overflowX : null,
+                        bodyMetrics: bodyStyle ? {
+                            width: bodyStyle.width,
+                            marginLeft: bodyStyle.marginLeft,
+                            marginRight: bodyStyle.marginRight,
+                            left: bodyStyle.left,
+                            transform: bodyStyle.transform
+                        } : null
+                    }, null, 2);
+                } catch (e) {
+                    return JSON.stringify({ error: String(e) });
+                }
+            };
+
+            // Password Manager Detection & Autofill (explicitly skips sensitive auth hosts)
+            function isAuthHostname(h) {
+                var clean = (h || '').toLowerCase();
+                var sensitive = [
+                    'accounts.google.com', 'accounts.youtube.com', 'myaccount.google.com',
+                    'appleid.apple.com', 'idmsa.apple.com', 'login.microsoftonline.com',
+                    'login.live.com', 'login.microsoft.com'
+                ];
+                for (var i = 0; i < sensitive.length; i++) {
+                    if (clean === sensitive[i] || clean.endsWith('.' + sensitive[i])) return true;
+                }
+                return false;
+            }
+
             function findUsernameForPassword(pwdInput) {
                 var scope = pwdInput.form || pwdInput.closest('div, section, main') || document;
                 var candidates = scope.querySelectorAll('input[type="email"], input[autocomplete="username"], input[autocomplete="email"], input[name*="user" i], input[name*="email" i], input[name*="login" i], input[type="text"]');
@@ -1023,7 +1309,7 @@ final class WebViewPool {
                 try {
                     if (!pwdInput || !pwdInput.value || pwdInput.value.length < 1) return;
                     var host = (location.hostname || '').toLowerCase();
-                    if (!host) return;
+                    if (!host || isAuthHostname(host)) return;
                     var username = findUsernameForPassword(pwdInput);
                     if (!username) return;
                     if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.novaPageEvent) {
@@ -1103,7 +1389,7 @@ final class WebViewPool {
                 return filled;
             };
 
-            // Web Page Translator DOM Engine (supports text nodes + input buttons/placeholders + dialogs up to 1200 entries)
+            // Web Page Translator DOM Engine + Bounded Dynamic Mutation Hook
             window.__novaCollectTranslatableNodes = function(forceRefresh) {
                 try {
                     if (!document.body) return '[]';
@@ -1188,6 +1474,7 @@ final class WebViewPool {
             window.__novaApplyTranslations = function(translationsMap) {
                 try {
                     if (!window.__novaTransEntries || !translationsMap) return 0;
+                    window.__novaApplyingTranslation = true;
                     var applied = 0;
                     for (var i = 0; i < window.__novaTransEntries.length; i++) {
                         var entry = window.__novaTransEntries[i];
@@ -1204,15 +1491,19 @@ final class WebViewPool {
                             applied++;
                         }
                     }
+                    window.__novaApplyingTranslation = false;
                     return applied;
                 } catch (e) {
+                    window.__novaApplyingTranslation = false;
                     return 0;
                 }
             };
 
             window.__novaRestoreOriginalPage = function() {
                 try {
+                    window.__novaEnableDynamicTranslation(false);
                     if (!window.__novaTransEntries) return false;
+                    window.__novaApplyingTranslation = true;
                     for (var i = 0; i < window.__novaTransEntries.length; i++) {
                         var entry = window.__novaTransEntries[i];
                         if (entry.node) {
@@ -1225,10 +1516,43 @@ final class WebViewPool {
                             }
                         }
                     }
+                    window.__novaApplyingTranslation = false;
                     return true;
                 } catch (e) {
+                    window.__novaApplyingTranslation = false;
                     return false;
                 }
+            };
+
+            window.__novaEnableDynamicTranslation = function(enable) {
+                try {
+                    if (window.__novaTransObserver) {
+                        window.__novaTransObserver.disconnect();
+                        window.__novaTransObserver = null;
+                    }
+                    clearTimeout(window.__novaTransDebounce);
+                    if (!enable || !document.body) return;
+                    var passes = 0;
+                    window.__novaTransObserver = new MutationObserver(function(mutations) {
+                        if (window.__novaApplyingTranslation || passes >= 6) return;
+                        var addedNodes = false;
+                        for (var i = 0; i < mutations.length; i++) {
+                            if (mutations[i].addedNodes && mutations[i].addedNodes.length > 0) {
+                                addedNodes = true;
+                                break;
+                            }
+                        }
+                        if (!addedNodes) return;
+                        clearTimeout(window.__novaTransDebounce);
+                        window.__novaTransDebounce = setTimeout(function() {
+                            passes++;
+                            if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.novaPageEvent) {
+                                window.webkit.messageHandlers.novaPageEvent.postMessage({ type: 'dynamicTranslationNeeded' });
+                            }
+                        }, 1100);
+                    });
+                    window.__novaTransObserver.observe(document.body, { childList: true, subtree: true });
+                } catch (e) {}
             };
 
             window.__novaDarkScript = true;

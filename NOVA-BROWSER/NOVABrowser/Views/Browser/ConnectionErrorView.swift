@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ConnectionErrorView: View {
     let errorMessage: String
@@ -79,6 +80,7 @@ struct ConnectionErrorView: View {
                         .font(.system(size: 14, weight: .medium))
                         .padding(.horizontal, 16)
                         .padding(.vertical, 10)
+                        .frame(minHeight: NovaMetrics.minTouchTarget)
                         .background(palette.elevatedSurface)
                         .foregroundColor(palette.primaryText)
                         .overlay(
@@ -88,6 +90,28 @@ struct ConnectionErrorView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
+
+                if let failedURL = failedURL,
+                   let url = URL(string: failedURL),
+                   URLResolver.isWebScheme(url) {
+                    Button {
+                        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+                    } label: {
+                        Label("Abrir en Safari", systemImage: "safari")
+                            .font(.system(size: 14, weight: .medium))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .frame(minHeight: NovaMetrics.minTouchTarget)
+                            .background(palette.elevatedSurface)
+                            .foregroundColor(palette.primaryText)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(palette.border, lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             .padding(.top, 4)
         }
