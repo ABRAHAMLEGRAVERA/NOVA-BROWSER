@@ -188,7 +188,7 @@ struct TopToolbarView: View {
 
                 // Chrome-style tab switcher counter [ N ]
                 Button {
-                    viewModel.showTabSwitcher = true
+                    viewModel.openTabSwitcher()
                 } label: {
                     let badgeColor = viewModel.activeTab.isIncognito
                         ? palette.incognitoAccent
@@ -325,6 +325,12 @@ struct TopToolbarView: View {
                         viewModel.showDownloads = true
                     } label: {
                         Label("Descargas", systemImage: "arrow.down.circle")
+                    }
+
+                    Button {
+                        viewModel.copyPageDiagnostics()
+                    } label: {
+                        Label("Copiar diagnóstico de página", systemImage: "stethoscope")
                     }
 
                     Divider()

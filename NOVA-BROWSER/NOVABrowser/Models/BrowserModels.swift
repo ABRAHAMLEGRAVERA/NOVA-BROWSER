@@ -105,6 +105,16 @@ struct BrowserTab: Identifiable, Codable, Equatable {
     var pendingCredentialSave: PendingCredentialSave?
     var lastAccessedAt: Date
 
+    // Runtime-only (never persisted)
+    /// Tab this one was opened from (links, popups). Closing this tab returns to the opener.
+    var openerTabID: UUID? = nil
+    /// Created by `window.open` and wired to its opener (OAuth / Identity popups).
+    var isPopupWindow: Bool = false
+    /// True once a page has actually been displayed in this tab.
+    var hasCommittedPage: Bool = false
+    /// The page finished loading but rendered nothing: shows a recovery banner.
+    var blankPageSuspected: Bool = false
+
     init(
         id: UUID = UUID(),
         title: String = "Inicio",

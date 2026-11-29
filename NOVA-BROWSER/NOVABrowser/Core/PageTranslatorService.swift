@@ -303,7 +303,7 @@ enum PageTranslatorService {
         }
 
         var request = URLRequest(url: url)
-        request.setValue("Mozilla/5.0 (iPad; CPU OS 15_8 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 CriOS/131.0.6778.103 Safari/605.1.15", forHTTPHeaderField: "User-Agent")
+        request.setValue(BrowserIdentity.downloadUserAgent, forHTTPHeaderField: "User-Agent")
 
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,

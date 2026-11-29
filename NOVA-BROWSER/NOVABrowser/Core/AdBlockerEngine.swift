@@ -37,7 +37,7 @@ final class AdBlockQuickFilter {
             return false
         }
         guard let targetHost = url.host?.lowercased() else { return false }
-        if FilterListParser.isProtectedVideoDomain(targetHost) {
+        if FilterListParser.isProtectedVideoDomain(targetHost) || BrowserIdentity.isAuthenticationHost(targetHost) {
             return false
         }
         return Self.matchesBlockedDomainSet(targetHost, domainSet: domainSet)
@@ -57,7 +57,7 @@ final class AdBlockQuickFilter {
         guard let url = url, let host = url.host?.lowercased() else {
             return false
         }
-        if FilterListParser.isProtectedVideoDomain(host) {
+        if FilterListParser.isProtectedVideoDomain(host) || BrowserIdentity.isAuthenticationHost(host) {
             return false
         }
         if Self.matchesBlockedDomainSet(host, domainSet: domainSet) {
@@ -82,14 +82,15 @@ final class AdBlockQuickFilter {
         if domainSet.contains(clean) {
             return true
         }
-        let parts = clean.split(separator: ".")
-        if parts.count >= 2 {
-            let root = "\(parts[parts.count - 2]).\(parts[parts.count - 1])"
-            if domainSet.contains(root) {
-                return true
-            }
+        // Walk up the labels ("a.b.ads.example.co.uk" -> "b.ads.example.co.uk" -> ... -> "example.co.uk"),
+        // never matching a bare public suffix such as "co.uk".
+        let registrable = BrowserIdentity.registrableDomain(of: clean)
+        var candidate = clean
+        while candidate.count > registrable.count, let dot = candidate.firstIndex(of: ".") {
+            candidate = String(candidate[candidate.index(after: dot)...])
+            if domainSet.contains(candidate) { return true }
         }
-        return false
+        return domainSet.contains(registrable)
     }
 }
 

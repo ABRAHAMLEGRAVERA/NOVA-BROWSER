@@ -25,6 +25,9 @@ final class WebTabRuntime {
     let coordinator: WebViewCoordinator
     var lastUsedAt: Date
     var hasLoadedInitialURL: Bool = false
+    var restoredFromSavedState: Bool = false
+    var isPopup: Bool = false
+    var crashRecoveryCount: Int = 0
 
     init(
         tabID: UUID,
@@ -59,6 +62,8 @@ final class WebViewPool {
     private let sharedNormalProcessPool = WKProcessPool()
     private var incognitoDataStore: WKWebsiteDataStore = .nonPersistent()
     private var memoryWarningObserver: NSObjectProtocol?
+    // Keep the currently selected page alive during memory-pressure pruning.
+    private var selectedRuntimeID: UUID?
 
     init() {
         memoryWarningObserver = NotificationCenter.default.addObserver(
@@ -67,7 +72,7 @@ final class WebViewPool {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                self?.evictBackgroundWebViews(keepingActiveID: nil)
+                self?.evictBackgroundWebViews(keepingActiveID: self?.selectedRuntimeID)
             }
         }
     }
@@ -82,6 +87,12 @@ final class WebViewPool {
         runtimes[tabID]
     }
 
+    /// Any live web view (the selected one first). Used to resume WebKit downloads after a relaunch.
+    func anyLiveWebView() -> WKWebView? {
+        if let id = selectedRuntimeID, let selected = runtimes[id] { return selected.webView }
+        return runtimes.values.first?.webView
+    }
+
     func getOrCreateRuntime(
         for tab: BrowserTab,
         adBlockerRuleList: WKContentRuleList?,
@@ -91,6 +102,7 @@ final class WebViewPool {
         videoPerformanceMode: Bool,
         coordinatorFactory: (UUID) -> WebViewCoordinator
     ) -> WebTabRuntime {
+        selectedRuntimeID = tab.id
         if let existing = runtimes[tab.id] {
             existing.lastUsedAt = Date()
             return existing
@@ -107,9 +119,8 @@ final class WebViewPool {
             config.processPool = sharedNormalProcessPool
         }
 
-        // Chrome-iPad WebKit UA satisfies Chrome/Firefox browser checks on anime/video sites while preserving
-        // tablet/desktop YouTube layout (no Mobile/ phone token) and Apple WebKit compatibility.
-        config.applicationNameForUserAgent = "Version/17.4 CriOS/131.0.6778.103 Safari/605.1.15"
+        // Identify as what NOVA really is (WebKit on this iPadOS release). See BrowserIdentity for the rationale.
+        config.applicationNameForUserAgent = BrowserIdentity.applicationNameForUserAgent
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
         config.allowsAirPlayForMediaPlayback = true
@@ -143,7 +154,7 @@ final class WebViewPool {
 
         let webView = WKWebView(frame: .zero, configuration: config)
         if tab.isDesktopMode {
-            webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+            webView.customUserAgent = BrowserIdentity.desktopUserAgent
         }
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsLinkPreview = true
@@ -162,8 +173,45 @@ final class WebViewPool {
             webView: webView,
             coordinator: coordinator
         )
+        // Restore back/forward list, scroll position and form state of a tab whose WebView was
+        // reclaimed (memory pressure / background trim / relaunch) instead of reloading from scratch.
+        if let state = loadSavedInteractionState(for: tab.id, isIncognito: tab.isIncognito) {
+            webView.interactionState = state
+            runtime.hasLoadedInitialURL = true
+            runtime.restoredFromSavedState = true
+        }
         runtimes[tab.id] = runtime
         return runtime
+    }
+
+    /// Registers a WebView that WebKit created for `window.open` (OAuth / Identity popups).
+    /// The WebView MUST have been created with the configuration WebKit handed us so that
+    /// `window.opener`, `postMessage` and shared sessions keep working.
+    func adoptPopupRuntime(
+        tabID: UUID,
+        isIncognito: Bool,
+        webView: WKWebView,
+        coordinator: WebViewCoordinator
+    ) {
+        evictIfNeeded(excluding: tabID)
+        webView.allowsBackForwardNavigationGestures = true
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.isOpaque = true
+        webView.backgroundColor = .systemBackground
+        webView.scrollView.backgroundColor = .systemBackground
+        webView.navigationDelegate = coordinator
+        webView.uiDelegate = coordinator
+        coordinator.attachObservers(to: webView)
+        let runtime = WebTabRuntime(
+            tabID: tabID,
+            isIncognito: isIncognito,
+            webView: webView,
+            coordinator: coordinator
+        )
+        runtime.hasLoadedInitialURL = true
+        runtime.isPopup = true
+        runtimes[tabID] = runtime
+        selectedRuntimeID = tabID
     }
 
     func applyForceDarkMode(_ enabled: Bool) {
@@ -208,27 +256,36 @@ final class WebViewPool {
         if let runtime = runtimes.removeValue(forKey: tabID) {
             runtime.tearDown()
         }
+        discardSavedInteractionState(for: tabID)
         if remainingIncognitoCount == 0 {
             incognitoDataStore = .nonPersistent()
         }
     }
 
     func removeAllRuntimes() {
-        for (_, runtime) in runtimes {
+        for (id, runtime) in runtimes {
             runtime.tearDown()
+            discardSavedInteractionState(for: id)
         }
         runtimes.removeAll()
+        clearAllSavedInteractionStates()
         incognitoDataStore = .nonPersistent()
     }
 
-    func evictBackgroundWebViews(keepingActiveID activeID: UUID?) {
+    /// Frees the WebView of a tab but first stores everything needed to bring it back exactly as it was.
+    private func reclaim(_ runtime: WebTabRuntime) {
+        storeInteractionState(of: runtime)
+        runtime.tearDown()
+        runtimes.removeValue(forKey: runtime.tabID)
+    }
+
+    func evictBackgroundWebViews(keepingActiveID activeID: UUID?, alsoKeep extraIDs: Set<UUID> = []) {
         let candidates = runtimes.values
-            .filter { $0.tabID != activeID }
+            .filter { $0.tabID != activeID && !extraIDs.contains($0.tabID) }
             .sorted { $0.lastUsedAt < $1.lastUsedAt }
 
         for candidate in candidates {
-            candidate.tearDown()
-            runtimes.removeValue(forKey: candidate.tabID)
+            reclaim(candidate)
         }
     }
 
@@ -238,13 +295,90 @@ final class WebViewPool {
                 .filter { $0.tabID != activeID }
                 .min { $0.lastUsedAt < $1.lastUsedAt }
             guard let victim = oldest else { break }
-            victim.tearDown()
-            runtimes.removeValue(forKey: victim.tabID)
+            reclaim(victim)
         }
     }
 
+    /// Entering the background: the selected tab (and the most recently used other tab) stay alive so a quick
+    /// app switch never reloads anything. Older tabs are reclaimed with their state saved.
     func trimMemoryForBackground(keepingActiveVideoTabID activeVideoTabID: UUID?) {
-        evictBackgroundWebViews(keepingActiveID: activeVideoTabID)
+        let keepID = activeVideoTabID ?? selectedRuntimeID
+        selectedRuntimeID = keepID
+        let mostRecentOther = runtimes.values
+            .filter { $0.tabID != keepID }
+            .max { $0.lastUsedAt < $1.lastUsedAt }?
+            .tabID
+        evictBackgroundWebViews(keepingActiveID: keepID, alsoKeep: mostRecentOther.map { [$0] } ?? [])
+    }
+
+    // MARK: - Interaction state (back/forward list, scroll, form state)
+
+    private var savedInteractionStates: [UUID: Data] = [:]
+
+    private static var stateDirectory: URL = {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("NOVABrowser/TabStates", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
+    private func stateFileURL(for tabID: UUID) -> URL {
+        Self.stateDirectory.appendingPathComponent("\(tabID.uuidString).state")
+    }
+
+    private func storeInteractionState(of runtime: WebTabRuntime) {
+        guard runtime.webView.url != nil,
+              let data = runtime.webView.interactionState as? Data,
+              !data.isEmpty else { return }
+        savedInteractionStates[runtime.tabID] = data
+        // Private tabs never touch the disk.
+        if !runtime.isIncognito {
+            try? data.write(to: stateFileURL(for: runtime.tabID), options: .atomic)
+        }
+    }
+
+    /// Snapshot every live normal tab to disk (called when the app leaves the foreground).
+    func persistInteractionStatesOfLiveTabs() {
+        for runtime in runtimes.values where !runtime.isPopup {
+            storeInteractionState(of: runtime)
+        }
+    }
+
+    private func loadSavedInteractionState(for tabID: UUID, isIncognito: Bool) -> Data? {
+        if let data = savedInteractionStates[tabID] { return data }
+        guard !isIncognito,
+              let data = try? Data(contentsOf: stateFileURL(for: tabID)),
+              !data.isEmpty else { return nil }
+        return data
+    }
+
+    private func discardSavedInteractionState(for tabID: UUID) {
+        savedInteractionStates.removeValue(forKey: tabID)
+        try? FileManager.default.removeItem(at: stateFileURL(for: tabID))
+    }
+
+    /// Privacy: forget every saved page state (used by "clear browsing data").
+    func discardAllSavedStates() {
+        clearAllSavedInteractionStates()
+    }
+
+    private func clearAllSavedInteractionStates() {
+        savedInteractionStates.removeAll()
+        if let files = try? FileManager.default.contentsOfDirectory(at: Self.stateDirectory, includingPropertiesForKeys: nil) {
+            for file in files { try? FileManager.default.removeItem(at: file) }
+        }
+    }
+
+    /// Removes state files of tabs that no longer exist (call after restoring the tab list at launch).
+    func pruneSavedStates(keeping liveTabIDs: Set<UUID>) {
+        guard let files = try? FileManager.default.contentsOfDirectory(at: Self.stateDirectory, includingPropertiesForKeys: nil) else { return }
+        for file in files {
+            let name = file.deletingPathExtension().lastPathComponent
+            if let id = UUID(uuidString: name), !liveTabIDs.contains(id) {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
     }
 
     private static func makeVideoAndFullscreenEarlyScript() -> WKUserScript {
@@ -597,6 +731,11 @@ final class WebViewPool {
                         'ytd-engagement-panel-title-header-renderer, ytd-engagement-panel-title-header-renderer #header, ytd-engagement-panel-title-header-renderer #visibility-button, ytm-engagement-panel-title-header-renderer {',
                         '  display: flex !important; visibility: visible !important; opacity: 1 !important;',
                         '}',
+                        // Shorts: YouTube auto-hides the player chrome (class ytp-autohide) until the video is paused.
+                        // Keep its own controls visible during playback; scoped to Shorts only, no controls are duplicated.
+                        'html[data-nova-yt-mode=\"shorts\"] .html5-video-player.ytp-autohide .ytp-chrome-bottom, html[data-nova-yt-mode=\"shorts\"] .html5-video-player.ytp-autohide .ytp-gradient-bottom {',
+                        '  opacity: 1 !important; visibility: visible !important;',
+                        '}',
                         // Bottom app-like navigation bar (strictly below YouTube menus/sheets/popups)
                         '#nova-yt-bottom-bar {',
                         '  position: fixed; left: 0; right: 0; bottom: 0; z-index: 500;',
@@ -744,12 +883,25 @@ final class WebViewPool {
                     } catch (e) {}
                 }
 
+                function keepShortsControlsVisible() {
+                    try {
+                        if ((location.pathname || '').toLowerCase().indexOf('/shorts') !== 0) return;
+                        var players = document.querySelectorAll('.html5-video-player.ytp-autohide');
+                        for (var i = 0; i < players.length; i++) {
+                            players[i].classList.remove('ytp-autohide');
+                        }
+                    } catch (e) {}
+                }
+
                 function attachScopedPlayerObserver() {
                     var player = document.getElementById('movie_player') || document.querySelector('.html5-video-player');
                     if (!player || player === observedPlayer) return;
                     if (playerObserver) playerObserver.disconnect();
                     observedPlayer = player;
-                    playerObserver = new MutationObserver(handleYouTubePlayerAds);
+                    playerObserver = new MutationObserver(function() {
+                        handleYouTubePlayerAds();
+                        keepShortsControlsVisible();
+                    });
                     playerObserver.observe(player, {
                         attributes: true,
                         attributeFilter: ['class']
@@ -840,6 +992,7 @@ final class WebViewPool {
                     }
                     sweepAdContainers(false);
                     attachScopedPlayerObserver();
+                    keepShortsControlsVisible();
                 }, 1500);
             }
 

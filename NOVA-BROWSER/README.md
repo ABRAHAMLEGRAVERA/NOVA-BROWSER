@@ -4,7 +4,7 @@ Navegador web nativo para iPad desarrollado en **Swift** y **SwiftUI** sobre **W
 
 ## Características principales
 
-- **Diseño minimalista estilo Safari moderno**: barra de direcciones redondeada, menú compacto de acciones, tira de pestañas con el botón `+` junto a las pestañas y adaptación automática a Split View en iPad.
+- **Diseño minimalista estilo Safari moderno**: barra de direcciones redondeada, menú compacto de acciones, selector de pestañas estilo Chrome (cuadrícula con miniaturas) y adaptación automática a Split View en iPad.
 - **Compatibilidad real con iOS 15.0+ / iPadOS 15.8.9**: sin APIs exclusivas de iOS 16, 17 o 18.
 - **Ventana flotante Picture-in-Picture (PiP)**: botón nativo de PiP en la barra superior y dentro de YouTube (vídeos normales y Shorts) con audio en segundo plano activo para seguir viendo mientras usas WhatsApp u otras apps.
 - **YouTube optimizado + Shorts fluidos**: sincronización estable de audio y vídeo al deslizar entre Shorts, corrección del panel de comentarios (`×` de cierre visible) y menú `⋮` (calidad y descripción) accesibles junto con barra inferior tipo app (**Inicio**, **Shorts**, **Suscripciones**, **Tú**).
@@ -19,3 +19,7 @@ Navegador web nativo para iPad desarrollado en **Swift** y **SwiftUI** sobre **W
 1. Sube el contenido de la carpeta `NOVA-BROWSER` a la raíz de un repositorio en GitHub (de modo que `codemagic.yaml` y `NOVABrowser.xcodeproj` queden en la raíz).
 2. Conecta el repositorio en **CodeMagic**.
 3. Selecciona `ios-nova-browser-signed` o `ios-nova-browser-unsigned`.
+
+### Nota sobre memoria y restauración
+
+La revisión reciente conserva el runtime de la pestaña seleccionada durante la poda por presión de memoria y al entrar en segundo plano, aunque no esté reproduciendo vídeo. Las pestañas no seleccionadas pueden liberarse y restaurarse posteriormente. El comportamiento de vídeo y descargas en segundo plano sigue condicionado por las políticas de iPadOS.

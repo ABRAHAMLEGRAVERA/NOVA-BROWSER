@@ -213,7 +213,7 @@ private final class SegmentedDownloadEngine: NSObject, URLSessionDataDelegate {
         super.init()
     }
 
-    func startBatch(id: UUID, url: URL, filename: String, totalBytes: Int64, segments: [DownloadSegment]) {
+    func startBatch(id: UUID, url: URL, filename: String, totalBytes: Int64, segments: [DownloadSegment], headers: [String: String] = [:]) {
         queue.addOperation { [weak self] in
             guard let self = self else { return }
             let jobDir = self.partsDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
@@ -241,6 +241,7 @@ private final class SegmentedDownloadEngine: NSObject, URLSessionDataDelegate {
 
                 var req = URLRequest(url: url)
                 req.setValue(self.userAgent, forHTTPHeaderField: "User-Agent")
+                for (field, value) in headers { req.setValue(value, forHTTPHeaderField: field) }
                 req.setValue("bytes=\(resumeOffset)-\(seg.endByte)", forHTTPHeaderField: "Range")
 
                 let task = self.session.dataTask(with: req)
@@ -410,7 +411,7 @@ final class DownloadManager: NSObject, ObservableObject {
     private let partsDirectory: URL
     private let indexURL: URL
 
-    private static let safariUA = "Mozilla/5.0 (iPad; CPU OS 15_8 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 CriOS/131.0.6778.103 Safari/605.1.15"
+    private static var safariUA: String { BrowserIdentity.downloadUserAgent }
     private static let maxThreadsPerDownload = 4
     private static let minBytesForSegmentation: Int64 = 524_288
 
@@ -423,6 +424,10 @@ final class DownloadManager: NSObject, ObservableObject {
     private var urlTaskIDs: [Int: UUID] = [:]
     private var singleSpeedTrackers: [UUID: (time: CFAbsoluteTime, bytes: Int64)] = [:]
     private var probeTasks: [UUID: Task<Void, Never>] = [:]
+    /// Per-download request headers (session cookies, referer). Memory only: never persisted.
+    private var requestHeaders: [UUID: [String: String]] = [:]
+    /// Lets a WKDownload be resumed even after a relaunch, when no web view has started a download yet.
+    var webViewProvider: (() -> WKWebView?)?
 
     private let segmentedEngine: SegmentedDownloadEngine
 
@@ -576,7 +581,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
     // MARK: - Fast Multi-Thread Direct Downloads
 
-    func startDirectDownload(url: URL, suggestedFilename: String? = nil) {
+    func startDirectDownload(url: URL, suggestedFilename: String? = nil, referer: String? = nil, incognito: Bool = false) {
         let urlString = url.absoluteString
         if items.contains(where: { $0.state == .downloading && $0.sourceURLString == urlString }) {
             return
@@ -595,14 +600,22 @@ final class DownloadManager: NSObject, ObservableObject {
         items.insert(item, at: 0)
         savePersistedDownloads()
 
-        probeAndLaunchDownload(id: id, url: url, filename: cleanName)
+        probeAndLaunchDownload(id: id, url: url, filename: cleanName, referer: referer, incognito: incognito)
     }
 
-    private func probeAndLaunchDownload(id: UUID, url: URL, filename: String) {
+    private func probeAndLaunchDownload(id: UUID, url: URL, filename: String, referer: String? = nil, incognito: Bool = false) {
         probeTasks[id]?.cancel()
         probeTasks[id] = Task { [weak self] in
             guard let self = self else { return }
-            let probe = await self.probeServerRangeSupport(for: url)
+
+            // Downloads that need the signed-in session (Drive, private files) get the cookies WebKit holds for
+            // that URL, read on demand and kept in memory only. Private tabs never send regular-session cookies.
+            var headers = await PrivacyDataManager.cookieHeaderFields(for: url, incognito: incognito)
+            if let referer = referer, !referer.isEmpty { headers["Referer"] = referer }
+            self.requestHeaders[id] = headers
+            if Task.isCancelled { return }
+
+            let probe = await self.probeServerRangeSupport(for: url, headers: headers)
             if Task.isCancelled { return }
 
             guard let idx = self.items.firstIndex(where: { $0.id == id }),
@@ -622,11 +635,11 @@ final class DownloadManager: NSObject, ObservableObject {
                 self.items[idx].activeConnections = threads
                 self.items[idx].segments = segments
                 self.savePersistedDownloads()
-                self.segmentedEngine.startBatch(id: id, url: url, filename: finalName, totalBytes: probe.totalBytes, segments: segments)
+                self.segmentedEngine.startBatch(id: id, url: url, filename: finalName, totalBytes: probe.totalBytes, segments: segments, headers: headers)
             } else {
                 self.items[idx].activeConnections = 1
                 self.savePersistedDownloads()
-                self.launchSingleURLSessionDownload(id: id, url: url)
+                self.launchSingleURLSessionDownload(id: id, url: url, headers: headers)
             }
         }
     }
@@ -637,11 +650,12 @@ final class DownloadManager: NSObject, ObservableObject {
         let suggestedFilename: String?
     }
 
-    private func probeServerRangeSupport(for url: URL) async -> ProbeResult {
+    private func probeServerRangeSupport(for url: URL, headers: [String: String] = [:]) async -> ProbeResult {
         var headReq = URLRequest(url: url)
         headReq.httpMethod = "HEAD"
         headReq.timeoutInterval = 10
         headReq.setValue(Self.safariUA, forHTTPHeaderField: "User-Agent")
+        for (field, value) in headers { headReq.setValue(value, forHTTPHeaderField: field) }
 
         if let (_, resp) = try? await urlSession.data(for: headReq),
            let http = resp as? HTTPURLResponse,
@@ -657,6 +671,7 @@ final class DownloadManager: NSObject, ObservableObject {
         rangeReq.httpMethod = "GET"
         rangeReq.timeoutInterval = 12
         rangeReq.setValue(Self.safariUA, forHTTPHeaderField: "User-Agent")
+        for (field, value) in headers { rangeReq.setValue(value, forHTTPHeaderField: field) }
         rangeReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
 
         if let (_, resp) = try? await urlSession.data(for: rangeReq),
@@ -696,9 +711,10 @@ final class DownloadManager: NSObject, ObservableObject {
         return result
     }
 
-    private func launchSingleURLSessionDownload(id: UUID, url: URL) {
+    private func launchSingleURLSessionDownload(id: UUID, url: URL, headers: [String: String] = [:]) {
         var request = URLRequest(url: url)
         request.setValue(Self.safariUA, forHTTPHeaderField: "User-Agent")
+        for (field, value) in headers { request.setValue(value, forHTTPHeaderField: field) }
         let task = urlSession.downloadTask(with: request)
         urlSessionTasks[id] = task
         urlTaskIDs[task.taskIdentifier] = id
@@ -763,7 +779,7 @@ final class DownloadManager: NSObject, ObservableObject {
         if item.isWKResumeData,
            let resumeFile = item.resumeDataFilename,
            let data = try? Data(contentsOf: partsDirectory.appendingPathComponent(resumeFile)),
-           let webView = lastWKWebView {
+           let webView = lastWKWebView ?? webViewProvider?() {
             try? FileManager.default.removeItem(at: partsDirectory.appendingPathComponent(resumeFile))
             items[idx].resumeDataFilename = nil
             items[idx].isWKResumeData = false
@@ -779,7 +795,17 @@ final class DownloadManager: NSObject, ObservableObject {
         if let segments = item.segments, !segments.isEmpty, let url = URL(string: item.sourceURLString), item.totalBytes > 0 {
             items[idx].activeConnections = max(1, segments.filter { !$0.isCompleted }.count)
             savePersistedDownloads()
-            segmentedEngine.startBatch(id: id, url: url, filename: item.filename, totalBytes: item.totalBytes, segments: segments)
+            let filename = item.filename
+            let totalBytes = item.totalBytes
+            Task { [weak self] in
+                guard let self = self else { return }
+                var headers = self.requestHeaders[id] ?? [:]
+                if headers.isEmpty {
+                    headers = await PrivacyDataManager.cookieHeaderFields(for: url)
+                }
+                self.requestHeaders[id] = headers
+                self.segmentedEngine.startBatch(id: id, url: url, filename: filename, totalBytes: totalBytes, segments: segments, headers: headers)
+            }
             return
         }
 

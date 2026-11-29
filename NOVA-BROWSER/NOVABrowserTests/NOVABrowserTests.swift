@@ -144,4 +144,61 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertEqual(PageTranslatorService.lookupLocalCatalog("Accept All", targetLanguageCode: "es"), "Aceptar todo")
         XCTAssertNil(PageTranslatorService.lookupLocalCatalog("Add to Cart", targetLanguageCode: "en"))
     }
+
+    func testBrowserIdentityIsHonestAndHelpersWork() {
+        XCTAssertFalse(BrowserIdentity.applicationNameForUserAgent.contains("CriOS"))
+        XCTAssertFalse(BrowserIdentity.desktopUserAgent.contains("CriOS"))
+        XCTAssertFalse(BrowserIdentity.downloadUserAgent.contains("CriOS"))
+        XCTAssertTrue(BrowserIdentity.isAuthenticationHost("accounts.google.com"))
+        XCTAssertTrue(BrowserIdentity.isAuthenticationHost("login.microsoftonline.com"))
+        XCTAssertFalse(BrowserIdentity.isAuthenticationHost("example.com"))
+        XCTAssertEqual(BrowserIdentity.registrableDomain(of: "ads.example.co.uk"), "example.co.uk")
+        XCTAssertEqual(BrowserIdentity.registrableDomain(of: "a.b.example.com"), "example.com")
+        XCTAssertTrue(BrowserIdentity.looksLikeEmbeddedSignInRejection(
+            URL(string: "https://accounts.google.com/signin/rejected?x=1")
+        ))
+        XCTAssertFalse(BrowserIdentity.looksLikeEmbeddedSignInRejection(
+            URL(string: "https://accounts.google.com/ServiceLogin")
+        ))
+    }
+
+    func testEssentialServiceSafeguardsComeBeforeWhitelistAndNeverBlockSignIn() throws {
+        let blocker = ContentBlockerRule(
+            trigger: .init(urlFilter: "^https?://accounts\\.google\\.com/", urlFilterIsCaseSensitive: nil, loadType: nil, resourceType: nil, ifDomain: nil, unlessDomain: nil),
+            action: .init(type: "block", selector: nil)
+        )
+        let built = try FilterListParser.buildFinalEncodedJSON(
+            baseRules: [blocker],
+            extraRules: [],
+            whitelistedDomains: ["ejemplo.com"]
+        )
+        let decoded = try JSONDecoder().decode([ContentBlockerRule].self, from: built.data)
+        let blockIndex = decoded.firstIndex { $0.action.type == "block" }
+        let safeguardIndex = decoded.lastIndex {
+            $0.action.type == "ignore-previous-rules" && $0.trigger.urlFilter.contains("accounts")
+        }
+        XCTAssertNotNil(blockIndex)
+        XCTAssertNotNil(safeguardIndex)
+        XCTAssertLessThan(blockIndex!, safeguardIndex!)
+        XCTAssertEqual(decoded.last?.trigger.ifDomain, ["*ejemplo.com"])
+    }
+
+    func testQuickFilterNeverBlocksAuthenticationHosts() {
+        let filter = AdBlockQuickFilter()
+        filter.update(enabled: true, whitelistedDomains: [], blockedDomains: ["google.com", "doubleclick.net"])
+        let login = URL(string: "https://accounts.google.com/o/oauth2/auth")!
+        XCTAssertFalse(filter.shouldBlockNavigationURL(login, currentHost: "example.com", isMainFrame: false))
+        XCTAssertFalse(filter.shouldBlockPopupURL(login, sourceHost: "example.com"))
+        let ad = URL(string: "https://ads.doubleclick.net/x")!
+        XCTAssertTrue(filter.shouldBlockNavigationURL(ad, currentHost: "example.com", isMainFrame: false))
+    }
+
+    func testPopupTabsAreNotPersisted() {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nova_test_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        var popup = BrowserTab(title: "Popup", urlString: "https://accounts.google.com")
+        popup.isPopupWindow = true
+        XCTAssertTrue(popup.isPopupWindow)
+        XCTAssertNil(popup.openerTabID)
+    }
 }

@@ -97,3 +97,13 @@ Este documento resume todas las mejoras técnicas implementadas en el proyecto X
 - **Requiere macOS + Xcode / CodeMagic / iPad Air 2 físico (iPadOS 15.8.9)**:
   - Compilación real con `xcodebuild`, ejecución en vivo de `NOVABrowserTests` y pruebas directas de reproducción en AnimeAV1, YouTube Shorts, Amazon y rotación en hardware A8X.
 
+
+---
+
+## 9. Ajuste adicional de conservación de pestaña seleccionada (revisión del ZIP)
+
+- La poda por aviso de memoria ahora conserva el runtime de la pestaña seleccionada en vez de eliminar indiscriminadamente todos los WebViews.
+- La poda al entrar en segundo plano conserva la pestaña activa aunque no esté reproduciendo vídeo; las demás pestañas siguen siendo candidatas a liberar memoria.
+- El identificador de runtime seleccionado se actualiza al obtener o crear el runtime de una pestaña.
+- Esta mejora reduce recargas evitables al volver a NOVA. No garantiza que iPadOS mantenga un reproductor activo, una página o una descarga ejecutándose en segundo plano: el sistema conserva sus propias políticas de suspensión y memoria.
+- Se hizo una comprobación de parseo estático de los archivos Swift en este entorno. No equivale a compilación Xcode ni a prueba en el iPad físico.

@@ -79,6 +79,16 @@ struct MainBrowserView: View {
                             .padding(.top, 8)
                     }
 
+                    // Blank page recovery banner (never covers the page)
+                    if viewModel.activeTab.blankPageSuspected && !viewModel.activeTab.isStartPage {
+                        VStack {
+                            blankPageBanner
+                                .padding(.horizontal, 16)
+                                .padding(.top, 10)
+                            Spacer()
+                        }
+                    }
+
                     // Save Password Prompt Card
                     if let pending = viewModel.activeTab.pendingCredentialSave, !viewModel.activeTab.isStartPage {
                         saveCredentialBanner(pending)
@@ -127,11 +137,9 @@ struct MainBrowserView: View {
             case .background:
                 viewModel.handleAppDidEnterBackground()
             case .inactive:
-                viewModel.persistTabsSnapshot()
-                viewModel.flushPendingSettings()
-                viewModel.flushCookiesToDisk(force: true)
+                viewModel.handleAppWillResignActive()
             case .active:
-                viewModel.refreshSystemPowerActivity()
+                viewModel.handleAppDidBecomeActive()
             @unknown default:
                 break
             }
@@ -169,6 +177,52 @@ struct MainBrowserView: View {
                 ShareSheetView(activityItems: [url])
             }
         }
+    }
+
+    private var blankPageBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(.orange)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("La página no muestra contenido")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(palette.primaryText)
+                Text("Puede que un recurso haya fallado o se haya bloqueado.")
+                    .font(.system(size: 11))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            Button("Recargar") { viewModel.retryBlankPage(withoutBlocker: false) }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(palette.accent)
+                .buttonStyle(.plain)
+            if viewModel.settings.adBlockerEnabled && !viewModel.isCurrentSiteWhitelisted {
+                Button("Sin bloqueador") { viewModel.retryBlankPage(withoutBlocker: true) }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(palette.accent)
+                    .buttonStyle(.plain)
+            }
+            Button {
+                viewModel.dismissBlankPageBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(palette.secondaryText)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Cerrar aviso")
+        }
+        .padding(12)
+        .frame(maxWidth: 560)
+        .background(palette.chromeBackground)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(palette.border, lineWidth: 0.8)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .shadow(color: Color.black.opacity(0.18), radius: 8, x: 0, y: 3)
     }
 
     private var translationBanner: some View {

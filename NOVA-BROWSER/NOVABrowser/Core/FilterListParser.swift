@@ -156,10 +156,14 @@ enum FilterListParser {
         let baseBlocking = baseRules.filter { $0.action.type != "ignore-previous-rules" }
         let baseSafeguards = baseRules.filter { $0.action.type == "ignore-previous-rules" }
 
-        let extraLimit = max(0, maxCompiledRulesForLegacyiPad - baseBlocking.count - baseSafeguards.count - 2)
+        let essentialSafeguards = essentialServiceSafeguards()
+        let extraLimit = max(0, maxCompiledRulesForLegacyiPad - baseBlocking.count - baseSafeguards.count - essentialSafeguards.count - 2)
         combined.append(contentsOf: baseBlocking)
         combined.append(contentsOf: extraRules.prefix(extraLimit))
         combined.append(contentsOf: baseSafeguards)
+        // Always last (before the user's per-site exceptions): no downloaded filter list may ever block sign-in,
+        // Google Drive/Docs or their static assets.
+        combined.append(contentsOf: essentialSafeguards)
 
         let normalizedWhitelist = whitelistedDomains
             .map { URLResolver.normalizeDomainString($0) }
@@ -184,6 +188,39 @@ enum FilterListParser {
         let encoder = JSONEncoder()
         let data = try encoder.encode(combined)
         return (data, combined.count)
+    }
+
+    /// `ignore-previous-rules` for identity providers and Google Drive/Docs. One rule per host on purpose:
+    /// no regex alternation, so the rule list always compiles on WebKit 15.
+    static func essentialServiceSafeguards() -> [ContentBlockerRule] {
+        let patterns: [String] = [
+            "^https?://accounts\\.google\\.com/",
+            "^https?://accounts\\.youtube\\.com/",
+            "^https?://drive\\.google\\.com/",
+            "^https?://docs\\.google\\.com/",
+            "^https?://apis\\.google\\.com/",
+            "^https?://www\\.google\\.com/recaptcha/",
+            "^https?://([a-z0-9-]+\\.)*gstatic\\.com/",
+            "^https?://([a-z0-9-]+\\.)*googleusercontent\\.com/",
+            "^https?://([a-z0-9-]+\\.)*recaptcha\\.net/",
+            "^https?://appleid\\.apple\\.com/",
+            "^https?://idmsa\\.apple\\.com/",
+            "^https?://login\\.microsoftonline\\.com/",
+            "^https?://login\\.live\\.com/"
+        ]
+        return patterns.map { pattern in
+            ContentBlockerRule(
+                trigger: ContentBlockerRule.Trigger(
+                    urlFilter: pattern,
+                    urlFilterIsCaseSensitive: nil,
+                    loadType: nil,
+                    resourceType: nil,
+                    ifDomain: nil,
+                    unlessDomain: nil
+                ),
+                action: ContentBlockerRule.Action(type: "ignore-previous-rules", selector: nil)
+            )
+        }
     }
 
     static func isValidASCIIHostname(_ host: String) -> Bool {
