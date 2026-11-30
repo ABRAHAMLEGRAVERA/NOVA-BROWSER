@@ -1,9 +1,11 @@
 import SwiftUI
+import WebKit
 
 struct SettingsView: View {
     @Environment(\.presentationMode) private var presentationMode
     @ObservedObject var viewModel: BrowserViewModel
 
+    @State private var breakdown = StorageBreakdown()
     @State private var showClearHistoryAlert = false
     @State private var showClearCookiesAlert = false
     @State private var showClearPasswordsAlert = false
@@ -18,10 +20,128 @@ struct SettingsView: View {
     var body: some View {
         NavigationView {
             Form {
-                // 1. Bloqueador de anuncios
+                // 1. Apariencia
                 Section(
-                    header: Text("Bloqueador de anuncios y rastreadores"),
-                    footer: Text("Utiliza reglas nativas WKContentRuleList de WebKit junto con omisión automática inteligente en reproductores de vídeo.")
+                    header: Text("Apariencia"),
+                    footer: Text("El modo oscuro web oscurece páginas claras (y activa el tema oscuro de YouTube) manteniendo imágenes y vídeos con sus colores reales.")
+                ) {
+                    Picker("Tema de la aplicación", selection: Binding(
+                        get: { viewModel.settings.appearanceMode },
+                        set: { mode in
+                            viewModel.updateSettings { $0.appearanceMode = mode }
+                        }
+                    )) {
+                        ForEach(AppearanceMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+
+                    Toggle("Forzar modo oscuro en páginas web", isOn: Binding(
+                        get: { viewModel.settings.forceDarkWebPages },
+                        set: { enabled in
+                            viewModel.setForceDarkWebPages(enabled)
+                        }
+                    ))
+                }
+
+                // 2. Navegación
+                Section(header: Text("Navegación")) {
+                    HStack {
+                        Text("Motor de búsqueda")
+                        Spacer()
+                        Text("Google")
+                            .foregroundColor(.secondary)
+                    }
+
+                    Picker("Página de inicio", selection: Binding(
+                        get: { viewModel.settings.homePageMode },
+                        set: { mode in
+                            viewModel.updateSettings { $0.homePageMode = mode }
+                        }
+                    )) {
+                        ForEach(HomePageMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+
+                    if viewModel.settings.homePageMode == .customURL {
+                        TextField("URL de inicio personalizada", text: Binding(
+                            get: { viewModel.settings.customHomeURLString },
+                            set: { value in
+                                viewModel.updateSettings { $0.customHomeURLString = value }
+                            }
+                        ))
+                        .keyboardType(.URL)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                    }
+
+                    Toggle("Modo escritorio predeterminado", isOn: Binding(
+                        get: { viewModel.settings.defaultDesktopMode },
+                        set: { value in
+                            viewModel.updateSettings { $0.defaultDesktopMode = value }
+                        }
+                    ))
+
+                    Toggle("Restaurar pestañas al abrir", isOn: Binding(
+                        get: { viewModel.settings.restoreTabsOnLaunch },
+                        set: { value in
+                            viewModel.updateSettings { $0.restoreTabsOnLaunch = value }
+                        }
+                    ))
+
+                    NavigationLink(destination: BookmarksSettingsManagerView(viewModel: viewModel)) {
+                        HStack {
+                            Text("Administrar favoritos")
+                            Spacer()
+                            Text("\(viewModel.bookmarks.count)")
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+
+                // 3. Privacidad y seguridad
+                Section(
+                    header: Text("Privacidad y seguridad"),
+                    footer: Text("Las contraseñas se cifran en el Llavero de iOS. Si un sitio no admite HTTPS, NOVA vuelve a HTTP automáticamente y muestra «No seguro» en la barra.")
+                ) {
+                    Toggle("Actualizar HTTP a HTTPS automáticamente", isOn: Binding(
+                        get: { viewModel.settings.upgradeHTTPToHTTPS },
+                        set: { value in
+                            viewModel.updateSettings { $0.upgradeHTTPToHTTPS = value }
+                        }
+                    ))
+
+                    Toggle("Guardar contraseñas al iniciar sesión", isOn: Binding(
+                        get: { viewModel.settings.autoSavePasswords },
+                        set: { value in
+                            viewModel.updateSettings { $0.autoSavePasswords = value }
+                        }
+                    ))
+
+                    NavigationLink(
+                        destination: PasswordsManagerListView(viewModel: viewModel, passwordStore: viewModel.passwordStore) {
+                            presentationMode.wrappedValue.dismiss()
+                        }
+                    ) {
+                        HStack {
+                            Text("Administrar contraseñas")
+                            Spacer()
+                            Text("\(viewModel.passwordStore.credentials.count)")
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    Button("Borrar contraseñas guardadas") {
+                        showClearPasswordsAlert = true
+                    }
+                    .foregroundColor(.red)
+                }
+
+                // 4. Bloqueador de anuncios
+                Section(
+                    header: Text("Bloqueador de anuncios"),
+                    footer: Text("Utiliza reglas nativas WKContentRuleList de WebKit junto con protección automática para YouTube, Google Drive e inicios de sesión.")
                 ) {
                     Toggle("Activar bloqueador inteligente", isOn: Binding(
                         get: { viewModel.settings.adBlockerEnabled },
@@ -73,109 +193,35 @@ struct SettingsView: View {
                     }
                 }
 
-                // 2. Contraseñas y sesiones
+                // 5. Descargas
                 Section(
-                    header: Text("Contraseñas y sesiones"),
-                    footer: Text("Las contraseñas se cifran en el Llavero de iOS. Las sesiones y cookies normales se conservan al cerrar el navegador.")
-                ) {
-                    Toggle("Guardar contraseñas al iniciar sesión", isOn: Binding(
-                        get: { viewModel.settings.autoSavePasswords },
-                        set: { value in
-                            viewModel.updateSettings { $0.autoSavePasswords = value }
-                        }
-                    ))
-
-                    Button {
-                        presentationMode.wrappedValue.dismiss()
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                            viewModel.showPasswords = true
-                        }
-                    } label: {
-                        HStack {
-                            Text("Administrar contraseñas")
-                            Spacer()
-                            Text("\(viewModel.passwordStore.credentials.count)")
-                                .foregroundColor(.secondary)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                    .foregroundColor(.primary)
-                }
-
-                // 3. Privacidad y datos
-                Section(header: Text("Privacidad y datos de navegación")) {
-                    Button("Limpiar historial") {
-                        showClearHistoryAlert = true
-                    }
-                    .foregroundColor(.red)
-
-                    Button("Limpiar cookies y sesiones") {
-                        showClearCookiesAlert = true
-                    }
-                    .foregroundColor(.red)
-
-                    Button("Borrar contraseñas guardadas") {
-                        showClearPasswordsAlert = true
-                    }
-                    .foregroundColor(.red)
-
-                    Button("Limpiar todos los datos de navegación") {
-                        showClearAllDataAlert = true
-                    }
-                    .foregroundColor(.red)
-                }
-
-                // 4. Favoritos
-                Section(header: Text("Favoritos")) {
-                    NavigationLink(destination: BookmarksSettingsManagerView(viewModel: viewModel)) {
-                        HStack {
-                            Text("Administrar favoritos")
-                            Spacer()
-                            Text("\(viewModel.bookmarks.count)")
-                                .foregroundColor(.secondary)
-                        }
-                    }
-                }
-
-                // 5. Apariencia y modo oscuro web
-                Section(
-                    header: Text("Apariencia"),
-                    footer: Text("El modo oscuro web oscurece páginas claras (y activa el tema oscuro de YouTube) manteniendo imágenes y vídeos con sus colores reales.")
-                ) {
-                    Picker("Tema de la aplicación", selection: Binding(
-                        get: { viewModel.settings.appearanceMode },
-                        set: { mode in
-                            viewModel.updateSettings { $0.appearanceMode = mode }
-                        }
-                    )) {
-                        ForEach(AppearanceMode.allCases) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
-                    }
-
-                    Toggle("Forzar modo oscuro en páginas web", isOn: Binding(
-                        get: { viewModel.settings.forceDarkWebPages },
-                        set: { enabled in
-                            viewModel.setForceDarkWebPages(enabled)
-                        }
-                    ))
-                }
-
-                // 6. Navegación, traductor, vídeo y página de inicio
-                Section(
-                    header: Text("Navegación, traductor y vídeo"),
-                    footer: Text("La optimización de vídeo acelera YouTube y Shorts en iPad Air 2 y permite ventana flotante (PiP) al cambiar a otras apps como WhatsApp.")
+                    header: Text("Descargas"),
+                    footer: Text("Los archivos descargados se guardan en Archivos > En mi iPad > NOVA Browser > Descargas.")
                 ) {
                     HStack {
-                        Text("Motor de búsqueda")
+                        Text("Descargas activas")
                         Spacer()
-                        Text("Google")
+                        Text("\(viewModel.downloadManager.activeDownloadsCount)")
                             .foregroundColor(.secondary)
                     }
+                    HStack {
+                        Text("Elementos registrados")
+                        Spacer()
+                        Text("\(viewModel.downloadManager.items.count)")
+                            .foregroundColor(.secondary)
+                    }
+                    Button("Abrir gestor de descargas") {
+                        presentationMode.wrappedValue.dismiss()
+                        viewModel.showDownloads = true
+                    }
+                }
 
-                    Picker("Idioma de traducción", selection: Binding(
+                // 6. Traductor
+                Section(
+                    header: Text("Traductor"),
+                    footer: Text("Cuando traduces una página, el texto visible se envía a Google Translate.")
+                ) {
+                    Picker("Idioma predeterminado", selection: Binding(
                         get: { viewModel.settings.defaultTranslationLanguage },
                         set: { lang in
                             viewModel.updateSettings { $0.defaultTranslationLanguage = lang }
@@ -186,6 +232,66 @@ struct SettingsView: View {
                         }
                     }
 
+                    HStack {
+                        Text("Idiomas recordados por sitio")
+                        Spacer()
+                        Text("\(viewModel.settings.siteTranslationLanguages.count)")
+                            .foregroundColor(.secondary)
+                    }
+
+                    if !viewModel.settings.siteTranslationLanguages.isEmpty {
+                        Button("Olvidar preferencias por sitio") {
+                            viewModel.updateSettings { $0.siteTranslationLanguages.removeAll() }
+                            viewModel.showToast("Preferencias de idioma por sitio restablecidas")
+                        }
+                    }
+                }
+
+                // 7. Almacenamiento y caché
+                Section(
+                    header: Text("Almacenamiento y caché"),
+                    footer: Text("Las cookies normales y el caché de WebKit se conservan entre sesiones. Puedes liberar espacio por categoría o por sitio web.")
+                ) {
+                    storageRow("Archivos descargados", bytes: breakdown.downloadsBytes)
+                    storageRow("Estados de pestañas", bytes: breakdown.tabStatesBytes)
+                    storageRow("Miniaturas de pestañas", bytes: breakdown.tabThumbsBytes)
+                    storageRow("Caché URLSession", bytes: breakdown.urlCacheBytes)
+
+                    NavigationLink(destination: WebsiteDataRecordsView(viewModel: viewModel)) {
+                        Text("Datos por sitio web (cookies y caché)")
+                    }
+
+                    Button("Limpiar caché web (conserva sesiones)") {
+                        viewModel.clearCacheOnly()
+                        refreshStorage()
+                    }
+
+                    Button("Limpiar miniaturas y estados guardados") {
+                        viewModel.clearSavedStatesAndThumbs()
+                        refreshStorage()
+                    }
+
+                    Button("Limpiar historial") {
+                        showClearHistoryAlert = true
+                    }
+                    .foregroundColor(.red)
+
+                    Button("Limpiar cookies y sesiones") {
+                        showClearCookiesAlert = true
+                    }
+                    .foregroundColor(.red)
+
+                    Button("Limpiar todos los datos de navegación") {
+                        showClearAllDataAlert = true
+                    }
+                    .foregroundColor(.red)
+                }
+
+                // 8. Avanzado
+                Section(
+                    header: Text("Avanzado"),
+                    footer: Text("La optimización de vídeo reduce animaciones pesadas de YouTube en iPad Air 2 y habilita Picture in Picture.")
+                ) {
                     Toggle("Optimización de vídeo y YouTube", isOn: Binding(
                         get: { viewModel.settings.videoPerformanceMode },
                         set: { value in
@@ -193,46 +299,10 @@ struct SettingsView: View {
                         }
                     ))
 
-                    Picker("Página de inicio", selection: Binding(
-                        get: { viewModel.settings.homePageMode },
-                        set: { mode in
-                            viewModel.updateSettings { $0.homePageMode = mode }
-                        }
-                    )) {
-                        ForEach(HomePageMode.allCases) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
+                    Button("Copiar diagnóstico de la página activa") {
+                        viewModel.copyPageDiagnostics()
                     }
 
-                    if viewModel.settings.homePageMode == .customURL {
-                        TextField("URL de inicio personalizada", text: Binding(
-                            get: { viewModel.settings.customHomeURLString },
-                            set: { value in
-                                viewModel.updateSettings { $0.customHomeURLString = value }
-                            }
-                        ))
-                        .keyboardType(.URL)
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
-                    }
-
-                    Toggle("Modo escritorio predeterminado", isOn: Binding(
-                        get: { viewModel.settings.defaultDesktopMode },
-                        set: { value in
-                            viewModel.updateSettings { $0.defaultDesktopMode = value }
-                        }
-                    ))
-
-                    Toggle("Restaurar pestañas al abrir", isOn: Binding(
-                        get: { viewModel.settings.restoreTabsOnLaunch },
-                        set: { value in
-                            viewModel.updateSettings { $0.restoreTabsOnLaunch = value }
-                        }
-                    ))
-                }
-
-                // 7. Acerca de
-                Section(header: Text("Información de la aplicación")) {
                     HStack {
                         Text("Aplicación")
                         Spacer()
@@ -268,6 +338,9 @@ struct SettingsView: View {
                     }
                 }
             }
+            .onAppear {
+                refreshStorage()
+            }
             .alert("¿Limpiar historial?", isPresented: $showClearHistoryAlert) {
                 Button("Limpiar", role: .destructive) {
                     viewModel.clearHistory()
@@ -279,6 +352,7 @@ struct SettingsView: View {
             .alert("¿Limpiar cookies?", isPresented: $showClearCookiesAlert) {
                 Button("Limpiar", role: .destructive) {
                     viewModel.clearCookies()
+                    refreshStorage()
                 }
                 Button("Cancelar", role: .cancel) {}
             } message: {
@@ -296,13 +370,27 @@ struct SettingsView: View {
             .alert("¿Limpiar todos los datos?", isPresented: $showClearAllDataAlert) {
                 Button("Limpiar todo", role: .destructive) {
                     viewModel.clearAllBrowsingData()
+                    refreshStorage()
                 }
                 Button("Cancelar", role: .cancel) {}
             } message: {
-                Text("Se eliminarán el historial, las cookies, la caché y el almacenamiento local de sitios web.")
+                Text("Se eliminarán el historial, las cookies, la caché, las miniaturas y el almacenamiento local de sitios web.")
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())
+    }
+
+    private func storageRow(_ title: String, bytes: Int64) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                .foregroundColor(.secondary)
+        }
+    }
+
+    private func refreshStorage() {
+        breakdown = viewModel.storageBreakdown()
     }
 
     private var adBlockStatusLabel: String {
@@ -318,6 +406,76 @@ struct SettingsView: View {
         case .error:
             return "Protección local"
         }
+    }
+}
+
+struct WebsiteDataRecordsView: View {
+    @ObservedObject var viewModel: BrowserViewModel
+    @State private var records: [WebsiteDataRecordItem] = []
+    @State private var searchText: String = ""
+    @State private var isLoading: Bool = true
+
+    private var filteredRecords: [WebsiteDataRecordItem] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return records }
+        return records.filter { $0.displayName.lowercased().contains(q) }
+    }
+
+    var body: some View {
+        List {
+            if isLoading {
+                HStack {
+                    ProgressView()
+                    Text("Consultando datos de WebKit...")
+                        .foregroundColor(.secondary)
+                }
+            } else if filteredRecords.isEmpty {
+                Text(records.isEmpty ? "No hay datos almacenados por sitios web." : "Sin coincidencias.")
+                    .foregroundColor(.secondary)
+            } else {
+                ForEach(filteredRecords) { item in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.displayName)
+                            .font(.system(size: 14, weight: .medium))
+                        Text(describeTypes(item.dataTypes))
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .onDelete { offsets in
+                    let targets = offsets.map { filteredRecords[$0] }
+                    let rawRecords = targets.map(\.record)
+                    let ids = Set(targets.map(\.id))
+                    records.removeAll { ids.contains($0.id) }
+                    viewModel.removeWebsiteDataRecords(rawRecords) {
+                        viewModel.showToast("Datos del sitio eliminados")
+                    }
+                }
+            }
+        }
+        .listStyle(InsetGroupedListStyle())
+        .searchable(text: $searchText, prompt: "Buscar dominio")
+        .navigationTitle("Datos por sitio")
+        .task {
+            let fetched = await viewModel.fetchWebsiteDataRecords()
+            records = fetched
+            isLoading = false
+        }
+    }
+
+    private func describeTypes(_ types: Set<String>) -> String {
+        var labels: [String] = []
+        if types.contains(WKWebsiteDataTypeCookies) { labels.append("Cookies") }
+        if types.contains(WKWebsiteDataTypeLocalStorage) || types.contains(WKWebsiteDataTypeSessionStorage) {
+            labels.append("Almacenamiento")
+        }
+        if types.contains(WKWebsiteDataTypeDiskCache) || types.contains(WKWebsiteDataTypeMemoryCache) {
+            labels.append("Caché")
+        }
+        if types.contains(WKWebsiteDataTypeIndexedDBDatabases) { labels.append("IndexedDB") }
+        if labels.isEmpty { labels.append("\(types.count) tipos") }
+        return labels.joined(separator: " · ")
     }
 }
 

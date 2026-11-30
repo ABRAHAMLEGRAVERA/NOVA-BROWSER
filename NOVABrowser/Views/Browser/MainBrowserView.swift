@@ -23,8 +23,6 @@ struct MainBrowserView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let isCompact = geo.size.width < 680
-
             VStack(spacing: 0) {
                 TopToolbarView(
                     viewModel: viewModel,
@@ -50,12 +48,6 @@ struct MainBrowserView: View {
                     }
                 }
 
-                TabStripView(
-                    viewModel: viewModel,
-                    palette: palette,
-                    isCompactWidth: isCompact
-                )
-
                 // Main Viewport
                 ZStack(alignment: .top) {
                     if viewModel.activeTab.isStartPage {
@@ -66,7 +58,6 @@ struct MainBrowserView: View {
                         )
                     } else {
                         WebViewRepresentable(viewModel: viewModel, tab: viewModel.activeTab)
-                            .id(viewModel.activeTabID)
                             .background(palette.canvasBackground)
                     }
 
@@ -80,19 +71,28 @@ struct MainBrowserView: View {
                             onBack: { viewModel.goBack() },
                             onHome: { viewModel.goHome() }
                         )
+                    } else if let httpCandidate = viewModel.activeTab.httpFallbackCandidateURLString, !viewModel.activeTab.isStartPage {
+                        httpFallbackWarningOverlay(candidateURLString: httpCandidate)
+                    }
+
+                    // Non-intrusive Blank Page Recovery Banner
+                    if viewModel.activeTab.blankPageSuspected && !viewModel.activeTab.isStartPage && viewModel.activeTab.errorMessage == nil {
+                        blankPageBanner
+                            .padding(.horizontal, 16)
+                            .padding(.top, 10)
                     }
 
                     // Active Translation Status Pill
                     if (viewModel.activeTab.isTranslating || viewModel.activeTab.isPageTranslated) && !viewModel.activeTab.isStartPage {
                         translationBanner
-                            .padding(.top, 8)
+                            .padding(.top, viewModel.activeTab.blankPageSuspected ? 64 : 8)
                     }
 
                     // Save Password Prompt Card
                     if let pending = viewModel.activeTab.pendingCredentialSave, !viewModel.activeTab.isStartPage {
                         saveCredentialBanner(pending)
                             .padding(.horizontal, 16)
-                            .padding(.top, (viewModel.activeTab.isPageTranslated || viewModel.activeTab.isTranslating) ? 52 : 10)
+                            .padding(.top, (viewModel.activeTab.isPageTranslated || viewModel.activeTab.isTranslating) ? 54 : 10)
                     }
 
                     if isAddressFocused {
@@ -132,9 +132,15 @@ struct MainBrowserView: View {
             isAddressFocused = true
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .background || phase == .inactive {
-                viewModel.persistTabsSnapshot()
-                viewModel.flushCookiesToDisk()
+            switch phase {
+            case .background:
+                viewModel.handleAppDidEnterBackground()
+            case .inactive:
+                viewModel.handleAppWillResignActive()
+            case .active:
+                viewModel.handleAppDidBecomeActive()
+            @unknown default:
+                break
             }
         }
         .sheet(isPresented: $viewModel.showTabSwitcher) {
@@ -170,6 +176,187 @@ struct MainBrowserView: View {
                 ShareSheetView(activityItems: [url])
             }
         }
+        .sheet(item: $viewModel.activePopupSession, onDismiss: {
+            viewModel.handlePopupSheetDismissed()
+        }) { session in
+            WebPopupSheetView(session: session, onClose: {
+                viewModel.closePopupSession()
+            })
+            .preferredColorScheme(viewModel.resolvedColorScheme)
+        }
+        .alert(
+            "Traducir con Google Translate",
+            isPresented: Binding(
+                get: { viewModel.pendingTranslationLanguage != nil },
+                set: { if !$0 { viewModel.pendingTranslationLanguage = nil } }
+            )
+        ) {
+            Button("Traducir página") {
+                viewModel.confirmTranslationPrivacyAndTranslate()
+            }
+            Button("Cancelar", role: .cancel) {
+                viewModel.pendingTranslationLanguage = nil
+            }
+        } message: {
+            Text("El texto visible de esta página se enviará al servicio externo de Google Translate para mostrarlo en el idioma seleccionado.")
+        }
+        .alert(
+            "Inicio de sesión restringido en WebView",
+            isPresented: Binding(
+                get: { viewModel.pendingSystemBrowserSignInURL != nil },
+                set: { if !$0 { viewModel.pendingSystemBrowserSignInURL = nil } }
+            )
+        ) {
+            Button("Abrir en Safari") {
+                viewModel.openPendingSignInInSafari()
+            }
+            Button("Cancelar", role: .cancel) {
+                viewModel.pendingSystemBrowserSignInURL = nil
+            }
+        } message: {
+            Text(viewModel.systemBrowserSignInAlertMessage)
+        }
+    }
+
+    private func httpFallbackWarningOverlay(candidateURLString: String) -> some View {
+        VStack(spacing: 18) {
+            Spacer()
+
+            ZStack {
+                Circle()
+                    .fill(palette.shieldPaused.opacity(0.16))
+                    .frame(width: 68, height: 68)
+
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundColor(palette.shieldPaused)
+            }
+
+            VStack(spacing: 6) {
+                Text("Este sitio no admite HTTPS")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundColor(palette.primaryText)
+
+                Text(candidateURLString)
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+
+                Text("NOVA intentó abrir este sitio mediante una conexión cifrada (HTTPS), pero el servidor no respondió. Continuar mediante HTTP enviará los datos sin cifrado.")
+                    .font(.system(size: 13.5))
+                    .foregroundColor(palette.secondaryText)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 4)
+            }
+            .frame(maxWidth: 460)
+
+            HStack(spacing: 12) {
+                if viewModel.activeTab.canGoBack {
+                    Button {
+                        viewModel.goBack()
+                    } label: {
+                        Label("Volver atrás", systemImage: "chevron.left")
+                            .font(.system(size: 14, weight: .semibold))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(palette.accent)
+                            .foregroundColor(.white)
+                            .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.smallCornerRadius, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    viewModel.goHome()
+                } label: {
+                    Label("Inicio", systemImage: "house")
+                        .font(.system(size: 14, weight: .medium))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(palette.subtleFill)
+                        .foregroundColor(palette.primaryText)
+                        .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.smallCornerRadius, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    viewModel.proceedWithoutHTTPSEncryption()
+                } label: {
+                    Text("Continuar sin cifrar")
+                        .font(.system(size: 14, weight: .semibold))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(palette.shieldPaused.opacity(0.18))
+                        .foregroundColor(palette.shieldPaused)
+                        .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.smallCornerRadius, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 4)
+
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.canvasBackground)
+    }
+
+    private var blankPageBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.system(size: 16))
+                .foregroundColor(palette.shieldPaused)
+
+            Text("Esta página parece estar en blanco.")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(palette.primaryText)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Button("Recargar") {
+                viewModel.retryBlankPage(withoutBlocker: false)
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundColor(palette.accent)
+            .buttonStyle(.plain)
+
+            if viewModel.settings.adBlockerEnabled && !viewModel.isCurrentSiteWhitelisted {
+                Button("Sin bloqueador") {
+                    viewModel.retryBlankPage(withoutBlocker: true)
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(palette.accent)
+                .foregroundColor(.white)
+                .clipShape(Capsule())
+                .buttonStyle(.plain)
+            }
+
+            Button {
+                viewModel.handleBlankPageWatchdog(tabID: viewModel.activeTabID, isSuspectedBlank: false)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(palette.secondaryText)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Cerrar aviso")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .frame(maxWidth: 620)
+        .background(palette.chromeBackground)
+        .overlay(
+            RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous)
+                .stroke(palette.border, lineWidth: 0.8)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous))
+        .shadow(color: Color.black.opacity(0.18), radius: 8, x: 0, y: 3)
     }
 
     private var translationBanner: some View {
@@ -252,10 +439,10 @@ struct MainBrowserView: View {
         .frame(maxWidth: 520)
         .background(palette.chromeBackground)
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous)
                 .stroke(palette.border, lineWidth: 0.8)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous))
         .shadow(color: Color.black.opacity(0.22), radius: 10, x: 0, y: 4)
     }
 
@@ -263,10 +450,40 @@ struct MainBrowserView: View {
         Group {
             Button("") { isAddressFocused = true }
                 .keyboardShortcut("l", modifiers: .command)
+            Button("") { viewModel.createNewTab(isIncognito: viewModel.activeTab.isIncognito) }
+                .keyboardShortcut("t", modifiers: .command)
             Button("") { viewModel.closeTab(viewModel.activeTabID) }
                 .keyboardShortcut("w", modifiers: .command)
+            Button("") { viewModel.reopenLastClosedTab() }
+                .keyboardShortcut("t", modifiers: [.command, .shift])
         }
         .frame(width: 0, height: 0)
         .opacity(0)
+    }
+}
+
+private struct WebPopupSheetView: View {
+    @ObservedObject var session: WebPopupSession
+    let onClose: () -> Void
+
+    var body: some View {
+        NavigationView {
+            PopupWebViewRepresentable(webView: session.webView)
+                .navigationTitle(session.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        if session.isLoading {
+                            ProgressView()
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Cerrar") {
+                            onClose()
+                        }
+                    }
+                }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
     }
 }

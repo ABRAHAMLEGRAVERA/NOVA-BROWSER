@@ -4,6 +4,7 @@ final class PersistenceStore {
     private let baseDirectory: URL
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
+    private let saveQueue = DispatchQueue(label: "com.novabrowser.persistence", qos: .utility)
 
     init(directory: URL? = nil) {
         if let directory = directory {
@@ -74,12 +75,17 @@ final class PersistenceStore {
     }
 
     private func load<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? decoder.decode(type, from: data)
+        saveQueue.sync {
+            guard let data = try? Data(contentsOf: url) else { return nil }
+            return try? decoder.decode(type, from: data)
+        }
     }
 
     private func save<T: Encodable>(_ value: T, to url: URL) {
-        guard let data = try? encoder.encode(value) else { return }
-        try? data.write(to: url, options: .atomic)
+        let localEncoder = encoder
+        saveQueue.async {
+            guard let data = try? localEncoder.encode(value) else { return }
+            try? data.write(to: url, options: .atomic)
+        }
     }
 }

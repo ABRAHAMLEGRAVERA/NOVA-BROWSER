@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import SwiftUI
+import UIKit
 import WebKit
 
 enum LibrarySection: String, CaseIterable, Identifiable {
@@ -11,8 +12,27 @@ enum LibrarySection: String, CaseIterable, Identifiable {
 }
 
 @MainActor
+final class WebPopupSession: Identifiable, ObservableObject {
+    let id = UUID()
+    let webView: WKWebView
+    let parentTabID: UUID
+    @Published var title: String
+    @Published var urlString: String
+    @Published var isLoading: Bool = true
+    var delegateProxy: PopupWebViewDelegate?
+
+    init(webView: WKWebView, parentTabID: UUID, initialURL: URL?) {
+        self.webView = webView
+        self.parentTabID = parentTabID
+        self.title = initialURL?.host ?? "Iniciar sesión"
+        self.urlString = initialURL?.absoluteString ?? ""
+    }
+}
+
+@MainActor
 final class BrowserViewModel: ObservableObject {
     @Published var tabs: [BrowserTab] = []
+    @Published var recentlyClosedTabs: [BrowserTab] = []
     @Published var activeTabID: UUID
     @Published var addressBarText: String = ""
     @Published var isEditingAddressBar: Bool = false
@@ -29,11 +49,15 @@ final class BrowserViewModel: ObservableObject {
     @Published var showSettings: Bool = false
     @Published var showPasswords: Bool = false
     @Published var showAdBlockPopover: Bool = false
+    @Published var showSiteInfoPopover: Bool = false
     @Published var showShareSheet: Bool = false
     @Published var shareFileURL: URL? = nil
     @Published var showDownloads: Bool = false
     @Published var showShortcutEditor: Bool = false
     @Published var editingShortcut: QuickShortcut? = nil
+    @Published var activePopupSession: WebPopupSession? = nil
+    @Published var pendingSystemBrowserSignInURL: URL? = nil
+    @Published var pendingTranslationLanguage: TranslationLanguage? = nil
     @Published var toastMessage: String? = nil
 
     let adBlocker: AdBlockerEngine
@@ -43,13 +67,23 @@ final class BrowserViewModel: ObservableObject {
     private let store: PersistenceStore
     private var cancellables = Set<AnyCancellable>()
     private var toastDismissWorkItem: DispatchWorkItem?
+    private var settingsSaveWorkItem: DispatchWorkItem?
+    private var powerActivityToken: NSObjectProtocol?
+    private var pendingReloadTabID: UUID?
+    private var pendingPopupDismissSignInURL: URL? = nil
+    private var activeTabTranslationTarget: [UUID: TranslationLanguage] = [:]
 
-    init(store: PersistenceStore = PersistenceStore()) {
+    init(
+        store: PersistenceStore = PersistenceStore(),
+        prepareAdBlocker: Bool = true
+    ) {
         self.store = store
         self.adBlocker = AdBlockerEngine()
         self.webViewPool = WebViewPool()
         self.downloadManager = DownloadManager()
         self.passwordStore = PasswordStore()
+
+        PrivacyDataManager.purgeLegacyCookieBackup()
 
         let loadedSettings = store.loadSettings()
         self.settings = loadedSettings
@@ -72,13 +106,26 @@ final class BrowserViewModel: ObservableObject {
             self.activeTabID = initialTab.id
         }
 
+        self.downloadManager.webViewProvider = { [weak self] in
+            self?.webViewPool.anyLiveWebView()
+        }
+        self.downloadManager.cleanupOrphanParts()
+
+        let validIDs = Set(self.tabs.map(\.id))
+        self.webViewPool.pruneSavedStates(keeping: validIDs)
+        TabSnapshotStore.shared.prune(keeping: validIDs)
+
         syncAddressBarToActiveTab()
         observeAdBlocker()
-        adBlocker.prepareInitialRules(
-            enabled: loadedSettings.adBlockerEnabled,
-            whitelistedDomains: loadedSettings.whitelistedDomains
-        )
-        PrivacyDataManager.restoreCookiesIntoWebKitStore()
+        observeDownloads()
+
+        if prepareAdBlocker {
+            adBlocker.prepareInitialRules(
+                enabled: loadedSettings.adBlockerEnabled,
+                upgradeHTTPToHTTPS: loadedSettings.upgradeHTTPToHTTPS,
+                whitelistedDomains: loadedSettings.whitelistedDomains
+            )
+        }
     }
 
     var activeTab: BrowserTab {
@@ -121,6 +168,14 @@ final class BrowserViewModel: ObservableObject {
         }
     }
 
+    func preferredTranslationLanguage(for tab: BrowserTab) -> TranslationLanguage {
+        if let host = tab.currentHost,
+           let saved = settings.siteTranslationLanguages[URLResolver.normalizeDomainString(host)] {
+            return saved
+        }
+        return settings.defaultTranslationLanguage
+    }
+
     private func observeAdBlocker() {
         adBlocker.$compiledRuleList
             .receive(on: RunLoop.main)
@@ -134,8 +189,138 @@ final class BrowserViewModel: ObservableObject {
                         self.adBlocker.isDomainWhitelisted(host, whitelistedDomains: self.settings.whitelistedDomains)
                     }
                 )
+                if let targetTabID = self.pendingReloadTabID {
+                    self.pendingReloadTabID = nil
+                    if let tab = self.tabs.first(where: { $0.id == targetTabID }), !tab.isStartPage {
+                        self.webViewPool.runtime(for: targetTabID)?.webView.reload()
+                    }
+                }
             }
             .store(in: &cancellables)
+    }
+
+    private func observeDownloads() {
+        downloadManager.$items
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.refreshSystemPowerActivity()
+            }
+            .store(in: &cancellables)
+    }
+
+    func refreshSystemPowerActivity() {
+        let shouldKeepResponsive = activeTab.hasVideoOnPage || downloadManager.activeDownloadsCount > 0
+        if shouldKeepResponsive {
+            if powerActivityToken == nil {
+                powerActivityToken = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiated],
+                    reason: "Active video playback or download in NOVA Browser"
+                )
+            }
+        } else if let token = powerActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            powerActivityToken = nil
+        }
+    }
+
+    func handleAppWillResignActive() {
+        persistTabsSnapshot()
+        flushPendingSettings()
+        if activeTab.hasVideoOnPage {
+            webViewPool.runtime(for: activeTabID)?.webView.evaluateJavaScript(
+                "window.__novaCapturePlayingVideos ? window.__novaCapturePlayingVideos() : false;",
+                completionHandler: nil
+            )
+        }
+        if !activeTab.isStartPage {
+            webViewPool.captureThumbnail(for: activeTabID, isIncognito: activeTab.isIncognito)
+        }
+        webViewPool.persistInteractionStatesOfLiveTabs(tabs)
+    }
+
+    func handleAppDidEnterBackground() {
+        persistTabsSnapshot()
+        flushPendingSettings()
+        webViewPool.persistInteractionStatesOfLiveTabs(tabs)
+        downloadManager.prepareForBackgroundExecution()
+
+        let sortedOthers = tabs
+            .filter { $0.id != activeTabID && !$0.isStartPage }
+            .sorted { $0.lastAccessedAt > $1.lastAccessedAt }
+        let mruID = sortedOthers.first?.id
+        webViewPool.trimMemoryForBackground(keepingActiveTabID: activeTabID, mruTabID: mruID)
+        refreshSystemPowerActivity()
+    }
+
+    func handleAppDidBecomeActive() {
+        downloadManager.endBackgroundTaskIfNeeded()
+        refreshSystemPowerActivity()
+        if activeTab.hasVideoOnPage {
+            AudioSessionController.activatePlayback()
+            webViewPool.runtime(for: activeTabID)?.webView.evaluateJavaScript(
+                "window.__novaRecoverActiveVideo ? window.__novaRecoverActiveVideo() : false;",
+                completionHandler: nil
+            )
+        } else {
+            AudioSessionController.deactivatePlayback()
+        }
+    }
+
+    // MARK: - OAuth / External Window Popups (Google Sign-In, etc.)
+
+    func presentPopupSession(
+        webView: WKWebView,
+        delegate: PopupWebViewDelegate,
+        initialURL: URL?,
+        parentTabID: UUID
+    ) {
+        closePopupSession()
+        let session = WebPopupSession(webView: webView, parentTabID: parentTabID, initialURL: initialURL)
+        session.delegateProxy = delegate
+        delegate.attachSession(session)
+        activePopupSession = session
+    }
+
+    func closePopupSession() {
+        if let session = activePopupSession {
+            session.webView.stopLoading()
+            session.webView.navigationDelegate = nil
+            session.webView.uiDelegate = nil
+            session.delegateProxy = nil
+            activePopupSession = nil
+        }
+    }
+
+    func queueSystemBrowserSignInAfterPopupDismiss(for url: URL?) {
+        pendingPopupDismissSignInURL = url
+    }
+
+    func handlePopupSheetDismissed() {
+        closePopupSession()
+        if let deferredURL = pendingPopupDismissSignInURL {
+            pendingPopupDismissSignInURL = nil
+            pendingSystemBrowserSignInURL = deferredURL
+        }
+    }
+
+    var systemBrowserSignInAlertMessage: String {
+        if let token = BrowserIdentity.signInRejectionReasonToken(in: pendingSystemBrowserSignInURL) {
+            return "Este proveedor bloquea el inicio de sesión dentro de navegadores integrados (\(token)). Puedes continuar de forma segura en Safari."
+        }
+        return "Este proveedor restringe el acceso integrado por políticas de seguridad del proveedor. Puedes continuar de forma segura en Safari."
+    }
+
+    func offerSystemBrowserSignIn(for url: URL?, tabID: UUID?) {
+        guard let url = url ?? (tabID.flatMap { id in tabs.first(where: { $0.id == id })?.currentURL }) else {
+            return
+        }
+        pendingSystemBrowserSignInURL = url
+    }
+
+    func openPendingSignInInSafari() {
+        guard let url = pendingSystemBrowserSignInURL else { return }
+        pendingSystemBrowserSignInURL = nil
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
     }
 
     // MARK: - WebView Runtime
@@ -174,6 +359,8 @@ final class BrowserViewModel: ObservableObject {
         tabs[idx].urlString = url.absoluteString
         tabs[idx].errorMessage = nil
         tabs[idx].failedURLString = nil
+        tabs[idx].httpFallbackCandidateURLString = nil
+        tabs[idx].blankPageSuspected = false
         tabs[idx].isLoading = true
         tabs[idx].estimatedProgress = 0.08
         tabs[idx].isPageTranslated = false
@@ -181,7 +368,7 @@ final class BrowserViewModel: ObservableObject {
         tabs[idx].isTranslating = false
         tabs[idx].pendingCredentialSave = nil
         tabs[idx].lastAccessedAt = Date()
-        if tabs[idx].title == "Inicio" {
+        if tabs[idx].title == "Inicio" || tabs[idx].title == "Incógnito" {
             tabs[idx].title = URLResolver.displayTitle(for: url, pageTitle: nil)
         }
 
@@ -197,23 +384,26 @@ final class BrowserViewModel: ObservableObject {
     }
 
     func goBack() {
-        guard let runtime = webViewPool.runtime(for: activeTabID) else { return }
-        if runtime.webView.canGoBack {
-            runtime.webView.goBack()
-        } else if !activeTab.isStartPage {
-            goToStartPageInActiveTab()
+        tabs[activeTabIndex].httpFallbackCandidateURLString = nil
+        guard let runtime = webViewPool.runtime(for: activeTabID),
+              runtime.webView.canGoBack else {
+            return
         }
+        runtime.webView.goBack()
     }
 
     func goForward() {
-        guard let runtime = webViewPool.runtime(for: activeTabID) else { return }
-        if runtime.webView.canGoForward {
-            runtime.webView.goForward()
+        tabs[activeTabIndex].httpFallbackCandidateURLString = nil
+        guard let runtime = webViewPool.runtime(for: activeTabID),
+              runtime.webView.canGoForward else {
+            return
         }
+        runtime.webView.goForward()
     }
 
     func reloadOrStop() {
         guard !activeTab.isStartPage else { return }
+        tabs[activeTabIndex].httpFallbackCandidateURLString = nil
         if let runtime = webViewPool.runtime(for: activeTabID) {
             if activeTab.isLoading {
                 runtime.webView.stopLoading()
@@ -225,10 +415,51 @@ final class BrowserViewModel: ObservableObject {
                 navigate(to: url, in: activeTabID)
             } else {
                 tabs[activeTabIndex].errorMessage = nil
+                tabs[activeTabIndex].blankPageSuspected = false
                 runtime.webView.reload()
             }
         } else if let url = activeTab.currentURL {
             navigate(to: url, in: activeTabID)
+        }
+    }
+
+    func reloadCurrentTabFallback(tabID: UUID) {
+        guard let tab = tabs.first(where: { $0.id == tabID }),
+              let url = tab.currentURL else {
+            return
+        }
+        navigate(to: url, in: tabID)
+    }
+
+    func handleHTTPSUpgradeUnavailable(tabID: UUID, unencryptedURLString: String) {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        tabs[idx].isLoading = false
+        tabs[idx].estimatedProgress = 0
+        tabs[idx].blankPageSuspected = false
+        tabs[idx].errorMessage = nil
+        tabs[idx].failedURLString = nil
+        tabs[idx].httpFallbackCandidateURLString = unencryptedURLString
+    }
+
+    func proceedWithoutHTTPSEncryption() {
+        let idx = activeTabIndex
+        guard let candidate = tabs[idx].httpFallbackCandidateURLString,
+              let url = URL(string: candidate) else {
+            return
+        }
+        tabs[idx].httpFallbackCandidateURLString = nil
+        if let host = url.host {
+            webViewPool.runtime(for: activeTabID)?.coordinator.allowHTTPFallback(forHost: host)
+        }
+        navigate(to: url, in: activeTabID)
+    }
+
+    func retryBlankPage(withoutBlocker: Bool) {
+        tabs[activeTabIndex].blankPageSuspected = false
+        if withoutBlocker && !isCurrentSiteWhitelisted {
+            toggleWhitelistForActiveSite()
+        } else {
+            reloadOrStop()
         }
     }
 
@@ -251,13 +482,16 @@ final class BrowserViewModel: ObservableObject {
         webViewPool.runtime(for: activeTabID)?.webView.stopLoading()
         webViewPool.removeRuntime(for: activeTabID, remainingIncognitoCount: incognitoTabsCount)
         tabs[idx].urlString = nil
-        tabs[idx].title = "Inicio"
+        tabs[idx].title = tabs[idx].isIncognito ? "Incógnito" : "Inicio"
         tabs[idx].isLoading = false
         tabs[idx].estimatedProgress = 0
         tabs[idx].canGoBack = false
         tabs[idx].canGoForward = false
         tabs[idx].errorMessage = nil
         tabs[idx].failedURLString = nil
+        tabs[idx].blankPageSuspected = false
+        tabs[idx].httpFallbackCandidateURLString = nil
+        tabs[idx].hasCommittedPage = false
         tabs[idx].hasVideoOnPage = false
         tabs[idx].detectedVideoURLString = nil
         tabs[idx].isPageTranslated = false
@@ -265,6 +499,8 @@ final class BrowserViewModel: ObservableObject {
         tabs[idx].isTranslating = false
         tabs[idx].pendingCredentialSave = nil
         addressBarText = ""
+        AudioSessionController.deactivatePlayback()
+        refreshSystemPowerActivity()
         persistTabsSnapshot()
     }
 
@@ -274,9 +510,8 @@ final class BrowserViewModel: ObservableObject {
         let isDesktop = tabs[idx].isDesktopMode
 
         if let runtime = webViewPool.runtime(for: activeTabID) {
-            runtime.webView.customUserAgent = isDesktop
-                ? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Safari/605.1.15"
-                : nil
+            runtime.coordinator.setDesktopMode(isDesktop)
+            runtime.webView.customUserAgent = isDesktop ? BrowserIdentity.desktopUserAgent : nil
             if !activeTab.isStartPage {
                 runtime.webView.reload()
             }
@@ -302,6 +537,53 @@ final class BrowserViewModel: ObservableObject {
         webViewPool.applyForceDarkMode(enabled)
     }
 
+    func copyPageDiagnostics() {
+        let tab = activeTab
+        var headerLines: [String: Any] = [
+            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0",
+            "osVersion": BrowserIdentity.osVersion,
+            "effectiveUserAgent": BrowserIdentity.effectiveUserAgent,
+            "isDesktopMode": tab.isDesktopMode,
+            "isIncognito": tab.isIncognito,
+            "adBlockerEnabled": settings.adBlockerEnabled,
+            "isWhitelisted": isCurrentSiteWhitelisted,
+            "blockedOnTab": tab.blockedCount,
+            "tabURL": tab.urlString ?? ""
+        ]
+
+        guard let runtime = webViewPool.runtime(for: tab.id) else {
+            if let data = try? JSONSerialization.data(withJSONObject: headerLines, options: .prettyPrinted),
+               let json = String(data: data, encoding: .utf8) {
+                UIPasteboard.general.string = json
+                showToast("Diagnóstico copiado al portapapeles")
+            }
+            return
+        }
+
+        let wv = runtime.webView
+        let sv = wv.scrollView
+        headerLines["wkWebViewFrame"] = NSCoder.string(for: wv.frame)
+        headerLines["contentOffset"] = NSCoder.string(for: sv.contentOffset)
+        headerLines["adjustedContentInset"] = NSCoder.string(for: sv.adjustedContentInset)
+        headerLines["safeAreaInsets"] = NSCoder.string(for: wv.safeAreaInsets)
+
+        wv.evaluateJavaScript("window.__novaCollectDiagnostics ? window.__novaCollectDiagnostics() : '{}';") { [weak self] result, _ in
+            Task { @MainActor in
+                var combined = headerLines
+                if let domJSON = result as? String,
+                   let domData = domJSON.data(using: .utf8),
+                   let domObj = try? JSONSerialization.jsonObject(with: domData) {
+                    combined["dom"] = domObj
+                }
+                if let data = try? JSONSerialization.data(withJSONObject: combined, options: .prettyPrinted),
+                   let str = String(data: data, encoding: .utf8) {
+                    UIPasteboard.general.string = str
+                    self?.showToast("Diagnóstico copiado al portapapeles")
+                }
+            }
+        }
+    }
+
     // MARK: - Video Fullscreen, Picture-in-Picture & Downloads
 
     func triggerNativeVideoFullscreen() {
@@ -309,6 +591,7 @@ final class BrowserViewModel: ObservableObject {
             showToast("Abre un vídeo primero")
             return
         }
+        AudioSessionController.activatePlayback()
         runtime.webView.evaluateJavaScript("window.__novaEnterVideoFullscreen ? window.__novaEnterVideoFullscreen() : false;") { [weak self] result, _ in
             Task { @MainActor in
                 let ok = (result as? Bool) ?? false
@@ -324,6 +607,7 @@ final class BrowserViewModel: ObservableObject {
             showToast("Abre un vídeo primero")
             return
         }
+        AudioSessionController.activatePlayback()
         runtime.webView.evaluateJavaScript("window.__novaEnterPictureInPicture ? window.__novaEnterPictureInPicture() : false;") { [weak self] result, _ in
             Task { @MainActor in
                 let ok = (result as? Bool) ?? false
@@ -340,20 +624,36 @@ final class BrowserViewModel: ObservableObject {
             return
         }
         let suggested = "\(URLResolver.normalizeDomainString(activeTab.currentHost ?? "video"))-\(Int(Date().timeIntervalSince1970)).mp4"
-        downloadManager.startDirectDownload(url: url, suggestedFilename: suggested)
+        downloadManager.startDirectDownload(
+            url: url,
+            suggestedFilename: suggested,
+            referer: activeTab.urlString,
+            incognito: activeTab.isIncognito
+        )
         showDownloads = true
         showToast("Descarga iniciada")
     }
 
-    func handleStartedWKDownload(_ download: WKDownload, url: URL?, webView: WKWebView? = nil) {
+    func handleStartedWKDownload(_ download: WKDownload, url: URL?, webView: WKWebView? = nil, tabID: UUID? = nil) {
         downloadManager.attachWKDownload(download, initialURL: url, webView: webView)
         showToast("Descargando archivo...")
+        if let tabID = tabID {
+            closeTabIfItOnlyExistedForDownload(tabID: tabID)
+        }
     }
 
     func handleVideoDetection(tabID: UUID, hasVideo: Bool, directURLString: String?) {
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
         tabs[idx].hasVideoOnPage = hasVideo
         tabs[idx].detectedVideoURLString = directURLString
+        if tabID == activeTabID {
+            if hasVideo {
+                AudioSessionController.activatePlayback()
+            } else {
+                AudioSessionController.deactivatePlayback()
+            }
+            refreshSystemPowerActivity()
+        }
     }
 
     // MARK: - Password Manager
@@ -362,8 +662,10 @@ final class BrowserViewModel: ObservableObject {
         guard settings.autoSavePasswords else { return }
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }), !tabs[idx].isIncognito else { return }
 
-        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedDomain = URLResolver.normalizeDomainString(domain)
+        guard !BrowserIdentity.isAuthenticationHost(normalizedDomain) else { return }
+
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanUser.isEmpty, !password.isEmpty, !normalizedDomain.isEmpty else { return }
 
         let alreadyIdentical = passwordStore.credentials.contains {
@@ -420,8 +722,25 @@ final class BrowserViewModel: ObservableObject {
 
     // MARK: - Page Translator
 
+    func requestTranslateActivePage(to language: TranslationLanguage? = nil) {
+        let target = language ?? preferredTranslationLanguage(for: activeTab)
+        if !settings.hasSeenTranslationPrivacyNotice {
+            pendingTranslationLanguage = target
+            return
+        }
+        translateActivePage(to: target)
+    }
+
+    func confirmTranslationPrivacyAndTranslate() {
+        let target = pendingTranslationLanguage ?? settings.defaultTranslationLanguage
+        pendingTranslationLanguage = nil
+        settings.hasSeenTranslationPrivacyNotice = true
+        store.saveSettings(settings)
+        translateActivePage(to: target)
+    }
+
     func translateActivePage(to language: TranslationLanguage? = nil) {
-        let target = language ?? settings.defaultTranslationLanguage
+        let target = language ?? preferredTranslationLanguage(for: activeTab)
         let tabID = activeTabID
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }),
               !tabs[idx].isStartPage,
@@ -430,8 +749,18 @@ final class BrowserViewModel: ObservableObject {
             return
         }
 
+        if let host = tabs[idx].currentHost {
+            let normalizedHost = URLResolver.normalizeDomainString(host)
+            if settings.siteTranslationLanguages[normalizedHost] != target {
+                settings.siteTranslationLanguages[normalizedHost] = target
+                scheduleDebouncedSettingsSave()
+            }
+        }
+
+        activeTabTranslationTarget[tabID] = target
         tabs[idx].isTranslating = true
-        runtime.webView.evaluateJavaScript("window.__novaCollectTranslatableNodes ? window.__novaCollectTranslatableNodes() : '[]';") { [weak self] result, _ in
+
+        runtime.webView.evaluateJavaScript("window.__novaCollectTranslatableNodes ? window.__novaCollectTranslatableNodes(true) : '[]';") { [weak self] result, _ in
             Task { @MainActor in
                 guard let self = self else { return }
                 guard let jsonStr = result as? String,
@@ -466,7 +795,9 @@ final class BrowserViewModel: ObservableObject {
                     return
                 }
 
-                self.webViewPool.runtime(for: tabID)?.webView.evaluateJavaScript("window.__novaApplyTranslations ? window.__novaApplyTranslations(\(payloadJSON)) : 0;") { _, _ in
+                self.webViewPool.runtime(for: tabID)?.webView.evaluateJavaScript(
+                    "window.__novaApplyTranslations ? window.__novaApplyTranslations(\(payloadJSON)) : 0; if (window.__novaEnableDynamicTranslation) window.__novaEnableDynamicTranslation(true);"
+                ) { _, _ in
                     Task { @MainActor in
                         if let currentIdx = self.tabs.firstIndex(where: { $0.id == tabID }) {
                             self.tabs[currentIdx].isTranslating = false
@@ -480,8 +811,43 @@ final class BrowserViewModel: ObservableObject {
         }
     }
 
+    func handleDynamicTranslationUpdate(tabID: UUID) {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }),
+              tabs[idx].isPageTranslated,
+              !tabs[idx].isTranslating,
+              let target = activeTabTranslationTarget[tabID],
+              let runtime = webViewPool.runtime(for: tabID) else {
+            return
+        }
+
+        runtime.webView.evaluateJavaScript("window.__novaCollectTranslatableNodes ? window.__novaCollectTranslatableNodes(true) : '[]';") { [weak self] result, _ in
+            Task { @MainActor in
+                guard let self = self,
+                      let jsonStr = result as? String,
+                      let data = jsonStr.data(using: .utf8),
+                      let nodes = try? JSONDecoder().decode([TranslationTextNode].self, from: data),
+                      !nodes.isEmpty else {
+                    return
+                }
+                let translatedMap = await PageTranslatorService.translateNodes(nodes, targetLanguageCode: target.rawValue)
+                guard !translatedMap.isEmpty else { return }
+                var stringKeyed: [String: String] = [:]
+                for (id, val) in translatedMap {
+                    stringKeyed[String(id)] = val
+                }
+                guard let payloadData = try? JSONSerialization.data(withJSONObject: stringKeyed),
+                      let payloadJSON = String(data: payloadData, encoding: .utf8) else { return }
+                self.webViewPool.runtime(for: tabID)?.webView.evaluateJavaScript(
+                    "window.__novaApplyTranslations ? window.__novaApplyTranslations(\(payloadJSON)) : 0;",
+                    completionHandler: nil
+                )
+            }
+        }
+    }
+
     func restoreOriginalPage() {
         let tabID = activeTabID
+        activeTabTranslationTarget.removeValue(forKey: tabID)
         webViewPool.runtime(for: tabID)?.webView.evaluateJavaScript("window.__novaRestoreOriginalPage ? window.__novaRestoreOriginalPage() : false;", completionHandler: nil)
         if let idx = tabs.firstIndex(where: { $0.id == tabID }) {
             tabs[idx].isPageTranslated = false
@@ -493,7 +859,12 @@ final class BrowserViewModel: ObservableObject {
 
     // MARK: - Tabs
 
-    func createNewTab(url: URL? = nil, isIncognito: Bool = false, select: Bool = true) {
+    func createNewTab(
+        url: URL? = nil,
+        isIncognito: Bool = false,
+        select: Bool = true,
+        openerTabID: UUID? = nil
+    ) {
         let initialURL: String?
         if let url = url {
             initialURL = url.absoluteString
@@ -508,11 +879,13 @@ final class BrowserViewModel: ObservableObject {
             title: initialURL == nil ? (isIncognito ? "Incógnito" : "Inicio") : URLResolver.displayTitle(for: resolvedURL, pageTitle: nil),
             urlString: initialURL,
             isIncognito: isIncognito,
-            isDesktopMode: settings.defaultDesktopMode
+            isDesktopMode: settings.defaultDesktopMode,
+            openerTabID: openerTabID
         )
         tabs.append(newTab)
         if select {
             activeTabID = newTab.id
+            webViewPool.markActiveTab(newTab.id)
             isEditingAddressBar = false
             syncAddressBarToActiveTab()
         }
@@ -521,22 +894,69 @@ final class BrowserViewModel: ObservableObject {
 
     func openLinkInNewTab(url: URL, inheritIncognitoFrom sourceTabID: UUID) {
         let isIncognito = tabs.first(where: { $0.id == sourceTabID })?.isIncognito ?? false
-        createNewTab(url: url, isIncognito: isIncognito, select: true)
+        createNewTab(url: url, isIncognito: isIncognito, select: true, openerTabID: sourceTabID)
+    }
+
+    func closeTabIfItOnlyExistedForDownload(tabID: UUID) {
+        guard tabs.count > 1,
+              let tab = tabs.first(where: { $0.id == tabID }),
+              !tab.hasCommittedPage,
+              tab.openerTabID != nil else {
+            return
+        }
+        closeTab(tabID)
+    }
+
+    func openTabSwitcher() {
+        if !activeTab.isStartPage {
+            webViewPool.captureThumbnail(for: activeTabID, isIncognito: activeTab.isIncognito) { [weak self] in
+                self?.showTabSwitcher = true
+            }
+        } else {
+            showTabSwitcher = true
+        }
     }
 
     func selectTab(_ tabID: UUID) {
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let previousID = activeTabID
+        let previousTab = activeTab
+        if previousID != tabID, !previousTab.isStartPage {
+            webViewPool.captureThumbnail(for: previousID, isIncognito: previousTab.isIncognito)
+            webViewPool.storeInteractionState(for: previousID, isIncognito: previousTab.isIncognito)
+        }
         tabs[idx].lastAccessedAt = Date()
         activeTabID = tabID
+        webViewPool.markActiveTab(tabID)
         isEditingAddressBar = false
         syncAddressBarToActiveTab()
+        if tabs[idx].hasVideoOnPage {
+            AudioSessionController.activatePlayback()
+        } else {
+            AudioSessionController.deactivatePlayback()
+        }
+        refreshSystemPowerActivity()
         persistTabsSnapshot()
     }
 
     func closeTab(_ tabID: UUID) {
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        let closingTab = tabs[idx]
         let wasActive = (tabID == activeTabID)
+
+        if !closingTab.isIncognito && !closingTab.isStartPage {
+            var archived = closingTab
+            archived.isLoading = false
+            archived.errorMessage = nil
+            archived.blankPageSuspected = false
+            recentlyClosedTabs.insert(archived, at: 0)
+            if recentlyClosedTabs.count > 10 {
+                recentlyClosedTabs.removeLast(recentlyClosedTabs.count - 10)
+            }
+        }
+
         tabs.remove(at: idx)
+        activeTabTranslationTarget.removeValue(forKey: tabID)
 
         let remainingIncognito = tabs.filter { $0.isIncognito }.count
         webViewPool.removeRuntime(for: tabID, remainingIncognitoCount: remainingIncognito)
@@ -546,18 +966,81 @@ final class BrowserViewModel: ObservableObject {
             tabs = [replacement]
             activeTabID = replacement.id
         } else if wasActive {
-            let nextIndex = min(idx, tabs.count - 1)
-            activeTabID = tabs[nextIndex].id
+            if let openerID = closingTab.openerTabID, tabs.contains(where: { $0.id == openerID }) {
+                activeTabID = openerID
+            } else {
+                let nextIndex = min(idx, tabs.count - 1)
+                activeTabID = tabs[nextIndex].id
+            }
         }
 
+        webViewPool.markActiveTab(activeTabID)
+        isEditingAddressBar = false
+        syncAddressBarToActiveTab()
+        if activeTab.hasVideoOnPage {
+            AudioSessionController.activatePlayback()
+        } else {
+            AudioSessionController.deactivatePlayback()
+        }
+        refreshSystemPowerActivity()
+        persistTabsSnapshot()
+    }
+
+    func closeTabs(_ targetIDs: Set<UUID>) {
+        guard !targetIDs.isEmpty else { return }
+        for id in targetIDs where tabs.contains(where: { $0.id == id }) {
+            closeTab(id)
+        }
+    }
+
+    func reopenLastClosedTab() {
+        guard !recentlyClosedTabs.isEmpty else { return }
+        var restored = recentlyClosedTabs.removeFirst()
+        restored.lastAccessedAt = Date()
+        tabs.append(restored)
+        activeTabID = restored.id
+        webViewPool.markActiveTab(restored.id)
         isEditingAddressBar = false
         syncAddressBarToActiveTab()
         persistTabsSnapshot()
+        showToast("Pestaña reabierta")
+    }
+
+    func moveTab(_ sourceID: UUID, before targetID: UUID) {
+        guard sourceID != targetID,
+              let fromIndex = tabs.firstIndex(where: { $0.id == sourceID }),
+              let targetIndex = tabs.firstIndex(where: { $0.id == targetID }),
+              tabs[fromIndex].isIncognito == tabs[targetIndex].isIncognito else {
+            return
+        }
+        let item = tabs.remove(at: fromIndex)
+        let insertIndex = min(targetIndex, tabs.count)
+        tabs.insert(item, at: insertIndex)
+        persistTabsSnapshot()
+    }
+
+    func closeOtherTabs(keeping keepTabID: UUID) {
+        guard let keepTab = tabs.first(where: { $0.id == keepTabID }) else { return }
+        let doomedIDs = tabs.filter { $0.id != keepTabID }.map { $0.id }
+        let remainingIncognito = keepTab.isIncognito ? 1 : 0
+        for id in doomedIDs {
+            activeTabTranslationTarget.removeValue(forKey: id)
+            webViewPool.removeRuntime(for: id, remainingIncognitoCount: remainingIncognito)
+        }
+        tabs = [keepTab]
+        activeTabID = keepTab.id
+        webViewPool.markActiveTab(keepTab.id)
+        isEditingAddressBar = false
+        syncAddressBarToActiveTab()
+        refreshSystemPowerActivity()
+        persistTabsSnapshot()
+        showToast("Otras pestañas cerradas")
     }
 
     func closeAllIncognitoTabs() {
         let incognitoIDs = tabs.filter { $0.isIncognito }.map { $0.id }
         for id in incognitoIDs {
+            activeTabTranslationTarget.removeValue(forKey: id)
             webViewPool.removeRuntime(for: id, remainingIncognitoCount: 0)
         }
         tabs.removeAll { $0.isIncognito }
@@ -568,17 +1051,21 @@ final class BrowserViewModel: ObservableObject {
         } else if !tabs.contains(where: { $0.id == activeTabID }) {
             activeTabID = tabs[0].id
         }
+        webViewPool.markActiveTab(activeTabID)
         syncAddressBarToActiveTab()
         persistTabsSnapshot()
         showToast("Pestañas privadas cerradas")
     }
 
     func closeAllTabs() {
+        activeTabTranslationTarget.removeAll()
         webViewPool.removeAllRuntimes()
         let fresh = BrowserTab(title: "Inicio", isDesktopMode: settings.defaultDesktopMode)
         tabs = [fresh]
         activeTabID = fresh.id
+        webViewPool.markActiveTab(fresh.id)
         isEditingAddressBar = false
+        AudioSessionController.deactivatePlayback()
         syncAddressBarToActiveTab()
         persistTabsSnapshot()
     }
@@ -616,6 +1103,22 @@ final class BrowserViewModel: ObservableObject {
             tabs[idx].blockedCount += count
         }
         settings.totalBlockedLifetime += count
+        scheduleDebouncedSettingsSave()
+    }
+
+    private func scheduleDebouncedSettingsSave() {
+        settingsSaveWorkItem?.cancel()
+        let snapshot = settings
+        let work = DispatchWorkItem { [weak self] in
+            self?.store.saveSettings(snapshot)
+        }
+        settingsSaveWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: work)
+    }
+
+    func flushPendingSettings() {
+        settingsSaveWorkItem?.cancel()
+        settingsSaveWorkItem = nil
         store.saveSettings(settings)
     }
 
@@ -661,6 +1164,8 @@ final class BrowserViewModel: ObservableObject {
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
         tabs[idx].errorMessage = nil
         tabs[idx].failedURLString = nil
+        tabs[idx].httpFallbackCandidateURLString = nil
+        tabs[idx].blankPageSuspected = false
         tabs[idx].hasVideoOnPage = false
         tabs[idx].detectedVideoURLString = nil
         tabs[idx].isPageTranslated = false
@@ -668,6 +1173,26 @@ final class BrowserViewModel: ObservableObject {
         tabs[idx].isTranslating = false
         tabs[idx].pendingCredentialSave = nil
         tabs[idx].isLoading = true
+        activeTabTranslationTarget.removeValue(forKey: tabID)
+        if tabID == activeTabID {
+            AudioSessionController.deactivatePlayback()
+            refreshSystemPowerActivity()
+        }
+    }
+
+    func handleDidCommitNavigation(tabID: UUID, url: URL?, canGoBack: Bool, canGoForward: Bool) {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        tabs[idx].hasCommittedPage = true
+        tabs[idx].blankPageSuspected = false
+        tabs[idx].httpFallbackCandidateURLString = nil
+        tabs[idx].canGoBack = canGoBack
+        tabs[idx].canGoForward = canGoForward
+        if let url = url, url.absoluteString != "about:blank" {
+            tabs[idx].urlString = url.absoluteString
+            if tabID == activeTabID && !isEditingAddressBar {
+                addressBarText = url.absoluteString
+            }
+        }
     }
 
     func handleDidFinishNavigation(tabID: UUID, url: URL?, title: String?) {
@@ -675,6 +1200,8 @@ final class BrowserViewModel: ObservableObject {
         tabs[idx].isLoading = false
         tabs[idx].estimatedProgress = 0
         tabs[idx].errorMessage = nil
+        tabs[idx].httpFallbackCandidateURLString = nil
+        tabs[idx].hasCommittedPage = true
 
         if let url = url, url.absoluteString != "about:blank" {
             tabs[idx].urlString = url.absoluteString
@@ -684,29 +1211,38 @@ final class BrowserViewModel: ObservableObject {
             }
             if !tabs[idx].isIncognito {
                 recordHistory(title: tabs[idx].title, urlString: url.absoluteString)
-                flushCookiesToDisk()
             }
-        }
 
-        if let runtime = webViewPool.runtime(for: tabID) {
-            let controller = runtime.webView.configuration.userContentController
-            controller.removeAllContentRuleLists()
-            let whitelisted = adBlocker.isDomainWhitelisted(
-                tabs[idx].currentHost,
-                whitelistedDomains: settings.whitelistedDomains
-            )
-            if settings.adBlockerEnabled && !whitelisted, let ruleList = adBlocker.compiledRuleList {
-                controller.add(ruleList)
+            if let host = url.host?.lowercased(),
+               host == "drive.google.com" || host == "drive.usercontent.google.com" {
+                webViewPool.runtime(for: tabID)?.webView.evaluateJavaScript(
+                    "window.__novaSubmitDriveDownloadIfPresent ? window.__novaSubmitDriveDownloadIfPresent() : false;"
+                ) { [weak self] result, _ in
+                    if (result as? Bool) == true {
+                        Task { @MainActor in
+                            self?.showToast("Confirmando descarga en Google Drive...")
+                        }
+                    }
+                }
             }
         }
 
         persistTabsSnapshot()
     }
 
+    func handleBlankPageWatchdog(tabID: UUID, isSuspectedBlank: Bool) {
+        guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
+        if !tabs[idx].isStartPage && tabs[idx].errorMessage == nil {
+            tabs[idx].blankPageSuspected = isSuspectedBlank
+        }
+    }
+
     func handleDidFailNavigation(tabID: UUID, message: String, failedURLString: String?) {
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
         tabs[idx].isLoading = false
         tabs[idx].estimatedProgress = 0
+        tabs[idx].blankPageSuspected = false
+        tabs[idx].httpFallbackCandidateURLString = nil
         tabs[idx].errorMessage = message
         tabs[idx].failedURLString = failedURLString ?? tabs[idx].urlString
     }
@@ -781,10 +1317,39 @@ final class BrowserViewModel: ObservableObject {
         showToast("Historial borrado")
     }
 
-    // MARK: - Privacy & Cookies
+    // MARK: - Privacy, Storage & Cookies
 
-    func flushCookiesToDisk() {
-        PrivacyDataManager.syncCookiesToPersistentBackup()
+    func storageBreakdown() -> StorageBreakdown {
+        PrivacyDataManager.calculateStorageBreakdown(downloadsDirectory: downloadManager.downloadsDirectory)
+    }
+
+    func clearSavedStatesAndThumbs() {
+        webViewPool.discardAllSavedStates()
+        TabSnapshotStore.shared.removeAll()
+        showToast("Miniaturas y estados en caché liberados")
+    }
+
+    func fetchWebsiteDataRecords() async -> [WebsiteDataRecordItem] {
+        await PrivacyDataManager.fetchWebsiteDataRecords()
+    }
+
+    func removeWebsiteDataRecords(_ records: [WKWebsiteDataRecord], completion: @escaping () -> Void) {
+        PrivacyDataManager.removeWebsiteDataRecords(records, completion: completion)
+    }
+
+    func clearCacheOnly() {
+        PrivacyDataManager.clearCacheOnly { [weak self] in
+            self?.showToast("Caché web liberada (sesiones conservadas)")
+        }
+    }
+
+    func clearDataForActiveSite() {
+        guard let host = activeTab.currentHost else { return }
+        let targetID = activeTabID
+        PrivacyDataManager.clearSiteData(forHost: host) { [weak self] in
+            self?.showToast("Datos de \(URLResolver.normalizeDomainString(host)) borrados")
+            self?.webViewPool.runtime(for: targetID)?.webView.reload()
+        }
     }
 
     func clearCookies() {
@@ -795,6 +1360,8 @@ final class BrowserViewModel: ObservableObject {
 
     func clearAllBrowsingData() {
         clearHistory()
+        webViewPool.discardAllSavedStates()
+        TabSnapshotStore.shared.removeAll()
         PrivacyDataManager.clearAllBrowsingData { [weak self] in
             self?.showToast("Cookies, caché e historial borrados")
         }
@@ -827,23 +1394,29 @@ final class BrowserViewModel: ObservableObject {
     func setAdBlockerEnabled(_ enabled: Bool) {
         settings.adBlockerEnabled = enabled
         store.saveSettings(settings)
+        if enabled && !activeTab.isStartPage {
+            pendingReloadTabID = activeTabID
+        }
         adBlocker.setEnabled(enabled, whitelistedDomains: settings.whitelistedDomains)
-        webViewPool.updateContentRuleList(
-            adBlocker.compiledRuleList,
-            enabled: enabled,
-            tabs: tabs,
-            isWhitelistedHost: { host in
-                self.adBlocker.isDomainWhitelisted(host, whitelistedDomains: self.settings.whitelistedDomains)
+        if !enabled {
+            webViewPool.updateContentRuleList(
+                nil,
+                enabled: false,
+                tabs: tabs,
+                isWhitelistedHost: { _ in false }
+            )
+            if !activeTab.isStartPage {
+                webViewPool.runtime(for: activeTabID)?.webView.reload()
             }
-        )
-        if !activeTab.isStartPage {
-            webViewPool.runtime(for: activeTabID)?.webView.reload()
         }
     }
 
     func toggleWhitelistForActiveSite() {
         guard let host = activeTab.currentHost else { return }
         let normalized = URLResolver.normalizeDomainString(host)
+        if settings.adBlockerEnabled && !activeTab.isStartPage {
+            pendingReloadTabID = activeTabID
+        }
         if isCurrentSiteWhitelisted {
             removeWhitelistDomain(normalized)
             showToast("Protección activada en \(normalized)")
@@ -851,7 +1424,7 @@ final class BrowserViewModel: ObservableObject {
             addWhitelistDomain(normalized)
             showToast("Bloqueador pausado en \(normalized)")
         }
-        if !activeTab.isStartPage {
+        if !settings.adBlockerEnabled && !activeTab.isStartPage {
             webViewPool.runtime(for: activeTabID)?.webView.reload()
         }
     }
@@ -886,12 +1459,17 @@ final class BrowserViewModel: ObservableObject {
     func updateSettings(_ mutate: (inout BrowserSettings) -> Void) {
         mutate(&settings)
         store.saveSettings(settings)
+        adBlocker.quickFilter.update(upgradeHTTPToHTTPS: settings.upgradeHTTPToHTTPS)
     }
 
     // MARK: - Persistence & Toast
 
     func persistTabsSnapshot() {
-        store.saveTabsSnapshot(PersistedTabsSnapshot(tabs: tabs, activeTabID: activeTabID))
+        let persistable = tabs.filter { !$0.isIncognito }
+        let safeActiveID = persistable.contains(where: { $0.id == activeTabID })
+            ? activeTabID
+            : persistable.first?.id
+        store.saveTabsSnapshot(PersistedTabsSnapshot(tabs: persistable, activeTabID: safeActiveID))
     }
 
     func showToast(_ message: String) {

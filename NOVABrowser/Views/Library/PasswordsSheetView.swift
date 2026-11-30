@@ -6,6 +6,28 @@ struct PasswordsSheetView: View {
     @ObservedObject var viewModel: BrowserViewModel
     @ObservedObject var passwordStore: PasswordStore
 
+    var body: some View {
+        NavigationView {
+            PasswordsManagerListView(viewModel: viewModel, passwordStore: passwordStore) {
+                presentationMode.wrappedValue.dismiss()
+            }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cerrar") {
+                        presentationMode.wrappedValue.dismiss()
+                    }
+                }
+            }
+        }
+        .navigationViewStyle(StackNavigationViewStyle())
+    }
+}
+
+struct PasswordsManagerListView: View {
+    @ObservedObject var viewModel: BrowserViewModel
+    @ObservedObject var passwordStore: PasswordStore
+    var onCloseAfterFill: (() -> Void)? = nil
+
     @State private var searchText: String = ""
     @State private var showEditor: Bool = false
     @State private var editingCredential: PasswordCredential? = nil
@@ -27,76 +49,68 @@ struct PasswordsSheetView: View {
     }
 
     var body: some View {
-        NavigationView {
-            List {
-                if !matchingCurrentHost.isEmpty {
-                    Section(header: Text("Sugeridas para esta página")) {
-                        ForEach(matchingCurrentHost) { cred in
-                            credentialRow(cred, showQuickFill: true)
-                        }
+        List {
+            if !matchingCurrentHost.isEmpty {
+                Section(header: Text("Sugeridas para esta página")) {
+                    ForEach(matchingCurrentHost) { cred in
+                        credentialRow(cred, showQuickFill: true)
                     }
                 }
+            }
 
-                Section(header: Text("Todas las contraseñas (\(filteredCredentials.count))")) {
-                    if filteredCredentials.isEmpty {
-                        VStack(spacing: 8) {
-                            Image(systemName: "key.fill")
-                                .font(.system(size: 26))
-                                .foregroundColor(.secondary)
-                            Text(passwordStore.credentials.isEmpty ? "Aún no hay contraseñas guardadas" : "Sin resultados")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundColor(.secondary)
-                            Text("Al iniciar sesión en cualquier sitio, NOVA te preguntará si deseas guardar tus datos de forma segura.")
-                                .font(.system(size: 12))
-                                .foregroundColor(.secondary)
-                                .multilineTextAlignment(.center)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 20)
-                    } else {
-                        ForEach(filteredCredentials) { cred in
-                            credentialRow(cred, showQuickFill: !viewModel.activeTab.isStartPage)
-                        }
-                        .onDelete { offsets in
-                            let targets = offsets.map { filteredCredentials[$0] }
-                            for item in targets {
-                                passwordStore.deleteCredential(item)
-                            }
-                        }
+            Section(header: Text("Todas las contraseñas (\(filteredCredentials.count))")) {
+                if filteredCredentials.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "key.fill")
+                            .font(.system(size: 26))
+                            .foregroundColor(.secondary)
+                        Text(passwordStore.credentials.isEmpty ? "Aún no hay contraseñas guardadas" : "Sin resultados")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(.secondary)
+                        Text("Al iniciar sesión en cualquier sitio, NOVA te preguntará si deseas guardar tus datos de forma segura.")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
                     }
-                }
-            }
-            .listStyle(InsetGroupedListStyle())
-            .searchable(text: $searchText, prompt: "Buscar sitio o usuario")
-            .navigationTitle("Contraseñas")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cerrar") {
-                        presentationMode.wrappedValue.dismiss()
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 20)
+                } else {
+                    ForEach(filteredCredentials) { cred in
+                        credentialRow(cred, showQuickFill: !viewModel.activeTab.isStartPage)
                     }
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        editingCredential = nil
-                        showEditor = true
-                    } label: {
-                        Image(systemName: "plus")
-                    }
-                    .accessibilityLabel("Añadir contraseña")
-                }
-            }
-            .sheet(isPresented: $showEditor) {
-                CredentialEditorSheet(credential: editingCredential) { domain, username, password in
-                    if let existing = editingCredential {
-                        passwordStore.updateCredential(existing, domain: domain, username: username, password: password)
-                    } else {
-                        passwordStore.saveCredential(domain: domain, username: username, password: password)
+                    .onDelete { offsets in
+                        let targets = offsets.map { filteredCredentials[$0] }
+                        for item in targets {
+                            passwordStore.deleteCredential(item)
+                        }
                     }
                 }
             }
         }
-        .navigationViewStyle(StackNavigationViewStyle())
+        .listStyle(InsetGroupedListStyle())
+        .searchable(text: $searchText, prompt: "Buscar sitio o usuario")
+        .navigationTitle("Contraseñas")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    editingCredential = nil
+                    showEditor = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .accessibilityLabel("Añadir contraseña")
+            }
+        }
+        .sheet(isPresented: $showEditor) {
+            CredentialEditorSheet(credential: editingCredential) { domain, username, password in
+                if let existing = editingCredential {
+                    passwordStore.updateCredential(existing, domain: domain, username: username, password: password)
+                } else {
+                    passwordStore.saveCredential(domain: domain, username: username, password: password)
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -135,7 +149,7 @@ struct PasswordsSheetView: View {
                 if showQuickFill {
                     Button("Rellenar") {
                         viewModel.fillCredential(cred)
-                        presentationMode.wrappedValue.dismiss()
+                        onCloseAfterFill?()
                     }
                     .font(.system(size: 12, weight: .semibold))
                     .padding(.horizontal, 10)

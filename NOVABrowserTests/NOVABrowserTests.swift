@@ -14,6 +14,53 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertTrue(googleSearchURL?.query?.contains("swift%20wkwebview%20ipad") == true)
     }
 
+    func testBrowserIdentityIsHonestAndOmitsMobileTokenAndSpoofing() {
+        let appUA = BrowserIdentity.applicationNameForUserAgent
+        XCTAssertTrue(appUA.contains("Safari/605.1.15"))
+        XCTAssertTrue(appUA.contains("Version/"))
+        XCTAssertFalse(appUA.contains("CriOS"))
+        XCTAssertFalse(appUA.contains("Mobile/"))
+        XCTAssertFalse(appUA.contains("17.4"))
+
+        XCTAssertFalse(BrowserIdentity.desktopUserAgent.contains("CriOS"))
+        XCTAssertFalse(BrowserIdentity.downloadUserAgent.contains("CriOS"))
+        XCTAssertTrue(BrowserIdentity.isLoginHost("accounts.google.com"))
+        XCTAssertTrue(BrowserIdentity.isAuthenticationHost("accounts.youtube.com"))
+        XCTAssertFalse(BrowserIdentity.isLoginHost("drive.google.com"))
+        XCTAssertTrue(BrowserIdentity.essentialServiceHosts.contains("drive.google.com"))
+        XCTAssertFalse(BrowserIdentity.isAuthenticationHost("doubleclick.net"))
+
+        let rejected = URL(string: "https://accounts.google.com/v3/signin/rejected?error=disallowed_useragent")
+        XCTAssertTrue(BrowserIdentity.looksLikeEmbeddedSignInRejection(rejected))
+        XCTAssertEqual(BrowserIdentity.signInRejectionReasonToken(in: rejected), "disallowed_useragent")
+        XCTAssertFalse(BrowserIdentity.looksLikeEmbeddedSignInRejection(URL(string: "https://www.google.com/search?q=swift")))
+
+        XCTAssertEqual(BrowserIdentity.registrableDomain(of: "news.bbc.co.uk"), "bbc.co.uk")
+        XCTAssertEqual(BrowserIdentity.registrableDomain(of: "sub.tienda.com.mx"), "tienda.com.mx")
+        XCTAssertEqual(BrowserIdentity.registrableDomain(of: "ads.example.com"), "example.com")
+    }
+
+    func testHTTPSUpgradePolicyNeverDowngradesTLSErrors() {
+        let tlsErrors = [
+            NSURLErrorSecureConnectionFailed,
+            NSURLErrorServerCertificateHasBadDate,
+            NSURLErrorServerCertificateUntrusted,
+            NSURLErrorServerCertificateHasUnknownRoot,
+            NSURLErrorServerCertificateNotYetValid,
+            NSURLErrorClientCertificateRejected,
+            NSURLErrorClientCertificateRequired
+        ]
+        for code in tlsErrors {
+            let err = NSError(domain: NSURLErrorDomain, code: code, userInfo: nil)
+            XCTAssertEqual(HTTPSUpgradePolicy.disposition(for: err), .rejectDoNotDowngrade)
+        }
+
+        let cannotConnect = NSError(domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost, userInfo: nil)
+        let timedOut = NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut, userInfo: nil)
+        XCTAssertEqual(HTTPSUpgradePolicy.disposition(for: cannotConnect), .offerUnencryptedFallback)
+        XCTAssertEqual(HTTPSUpgradePolicy.disposition(for: timedOut), .offerUnencryptedFallback)
+    }
+
     func testBrowserSettingsDecodesLegacySearchEngineSafely() throws {
         let legacyJSON = """
         {
@@ -27,9 +74,11 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertTrue(decoded.videoPerformanceMode)
         XCTAssertTrue(decoded.autoSavePasswords)
         XCTAssertEqual(decoded.defaultTranslationLanguage, .spanish)
+        XCTAssertFalse(decoded.hasSeenTranslationPrivacyNotice)
+        XCTAssertTrue(decoded.siteTranslationLanguages.isEmpty)
     }
 
-    func testFilterListParserProtectsYouTubeAndParsesEasyList() throws {
+    func testFilterListParserProtectsYouTubeAndEssentialServices() throws {
         let sampleEasyList = """
         ! Comment line
         [Adblock Plus 2.0]
@@ -45,6 +94,41 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertTrue(parsed.adDomains.contains("popads.net"))
         XCTAssertFalse(parsed.adDomains.contains("googlevideo.com"))
         XCTAssertFalse(parsed.rules.contains { $0.action.selector?.contains(":has(") == true })
+        XCTAssertTrue(FilterListParser.isProtectedVideoDomain("cdn.cloudflarestream.com"))
+        XCTAssertTrue(FilterListParser.isProtectedVideoDomain("dailymotion.com"))
+        XCTAssertTrue(FilterListParser.isProtectedVideoDomain("jwpcdn.com"))
+        XCTAssertTrue(FilterListParser.isProtectedVideoDomain("edge.jwpsrv.com"))
+        XCTAssertTrue(FilterListParser.isProtectedVideoDomain("voe.sx"))
+        XCTAssertTrue(FilterListParser.isProtectedVideoDomain("mp4upload.com"))
+        XCTAssertTrue(FilterListParser.isProtectedVideoDomain("vz-123.b-cdn.net"))
+
+        let safeguards = FilterListParser.essentialServiceSafeguards()
+        XCTAssertFalse(safeguards.isEmpty)
+        for rule in safeguards {
+            XCTAssertEqual(rule.action.type, "ignore-previous-rules")
+            XCTAssertFalse(rule.trigger.urlFilter.contains("|"))
+        }
+        let filters = safeguards.map(\.trigger.urlFilter)
+        XCTAssertTrue(filters.contains { $0.contains("drive\\.google\\.com") })
+        XCTAssertTrue(filters.contains { $0.contains("accounts\\.google\\.com") })
+        XCTAssertTrue(filters.contains { $0.contains("gstatic\\.com") })
+    }
+
+    func testAdBlockQuickFilterProtectsAuthAndMatchesRegistrableSuffix() {
+        let quick = AdBlockQuickFilter()
+        quick.update(
+            enabled: true,
+            upgradeHTTPToHTTPS: true,
+            whitelistedDomains: [],
+            blockedDomains: ["doubleclick.net", "badtracker.co.uk", "facebook.com", "paypal.com", "github.com"]
+        )
+
+        XCTAssertTrue(quick.shouldBlockNavigationURL(URL(string: "https://stats.doubleclick.net/beacon")!, currentHost: "example.com", isMainFrame: false))
+        XCTAssertTrue(quick.shouldBlockNavigationURL(URL(string: "https://cdn.badtracker.co.uk/pixel")!, currentHost: "example.com", isMainFrame: false))
+        XCTAssertTrue(quick.shouldBlockNavigationURL(URL(string: "https://connect.facebook.com/pixel")!, currentHost: "example.com", isMainFrame: false))
+        XCTAssertTrue(quick.shouldBlockNavigationURL(URL(string: "https://www.paypal.com/pixel")!, currentHost: "example.com", isMainFrame: false))
+        XCTAssertFalse(quick.shouldBlockNavigationURL(URL(string: "https://accounts.google.com/o/oauth2/v2/auth")!, currentHost: "example.com", isMainFrame: false))
+        XCTAssertFalse(quick.shouldBlockNavigationURL(URL(string: "https://drive.google.com/file/d/123")!, currentHost: nil, isMainFrame: true))
     }
 
     func testWhitelistAppendsIgnorePreviousRulesAtEnd() throws {
@@ -85,6 +169,57 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertEqual(loaded?.activeTabID, normalTab.id)
     }
 
+    @MainActor
+    func testViewModelSnapshotExcludesIncognitoAndSupportsTabsWorkflowAndReordering() {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nova_vm_test_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = PersistenceStore(directory: tempDir)
+        let vm = BrowserViewModel(store: store, prepareAdBlocker: false)
+
+        let rootID = vm.activeTabID
+        vm.navigate(to: URL(string: "https://example.com")!, in: rootID)
+
+        vm.createNewTab(url: URL(string: "https://es.wikipedia.org"), isIncognito: false, select: true, openerTabID: rootID)
+        let secondNormalID = vm.activeTabID
+
+        vm.createNewTab(url: URL(string: "https://duckduckgo.com"), isIncognito: true, select: true)
+
+        vm.persistTabsSnapshot()
+        let saved = store.loadTabsSnapshot()
+        XCTAssertEqual(saved?.tabs.count, 2)
+        XCTAssertFalse(saved?.tabs.contains(where: { $0.isIncognito }) == true)
+
+        // Closing normal child tab returns focus to openerTabID
+        vm.selectTab(secondNormalID)
+        vm.closeTab(secondNormalID)
+        XCTAssertEqual(vm.activeTabID, rootID)
+        XCTAssertEqual(vm.recentlyClosedTabs.count, 1)
+
+        // Reopen last closed normal tab
+        vm.reopenLastClosedTab()
+        XCTAssertEqual(vm.activeTab.urlString, "https://es.wikipedia.org")
+        XCTAssertTrue(vm.recentlyClosedTabs.isEmpty)
+
+        // Add third normal tab and verify both backward and 1-slot forward moveTab
+        let tabB = vm.activeTabID
+        vm.createNewTab(url: URL(string: "https://www.apple.com"), isIncognito: false, select: true)
+        let tabC = vm.activeTabID
+        // Normal order: [rootID, tabB, tabC]
+        vm.moveTab(rootID, before: tabB)
+        let normalOrderAfterForward = vm.tabs.filter { !$0.isIncognito }.map(\.id)
+        XCTAssertEqual(normalOrderAfterForward, [tabB, rootID, tabC])
+
+        vm.moveTab(tabC, before: tabB)
+        let normalOrderAfterBackward = vm.tabs.filter { !$0.isIncognito }.map(\.id)
+        XCTAssertEqual(normalOrderAfterBackward, [tabC, tabB, rootID])
+
+        // goBack when !canGoBack preserves current URL instead of destroying view
+        let currentURLBeforeBack = vm.activeTab.urlString
+        vm.goBack()
+        XCTAssertEqual(vm.activeTab.urlString, currentURLBeforeBack)
+    }
+
     func testDownloadItemSegmentsPersistAcrossPause() throws {
         let segs = [
             DownloadSegment(index: 0, startByte: 0, endByte: 999, downloadedBytes: 500, isCompleted: false),
@@ -109,6 +244,51 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertTrue(decoded.isVideo)
     }
 
+    @MainActor
+    func testDownloadManagerCleanupOrphanPartsAndBackgroundRecovery() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("nova_dl_test_\(UUID().uuidString)")
+        let partsDir = tempDir.appendingPathComponent(".parts", isDirectory: true)
+        try fm.createDirectory(at: partsDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let activeID = UUID()
+        let orphanID = UUID()
+        let pausedItem = DownloadItem(
+            id: activeID,
+            filename: "manual.pdf",
+            sourceURLString: "https://example.com/manual.pdf",
+            totalBytes: 100,
+            receivedBytes: 50,
+            progress: 0.5,
+            state: .paused,
+            supportsResume: true,
+            resumeDataFilename: "\(activeID.uuidString).resume"
+        )
+        let indexData = try JSONEncoder().encode([pausedItem])
+        try indexData.write(to: tempDir.appendingPathComponent(".downloads_index.json"))
+
+        try Data("keep".utf8).write(to: partsDir.appendingPathComponent("\(activeID.uuidString).resume"))
+        try Data("orphan".utf8).write(to: partsDir.appendingPathComponent("\(orphanID.uuidString).resume"))
+        try fm.createDirectory(at: partsDir.appendingPathComponent(orphanID.uuidString, isDirectory: true), withIntermediateDirectories: true)
+
+        let manager = DownloadManager(downloadsDirectory: tempDir, enableBackgroundSession: false)
+        XCTAssertTrue(fm.fileExists(atPath: partsDir.appendingPathComponent("\(activeID.uuidString).resume").path))
+        XCTAssertFalse(fm.fileExists(atPath: partsDir.appendingPathComponent("\(orphanID.uuidString).resume").path))
+        XCTAssertFalse(fm.fileExists(atPath: partsDir.appendingPathComponent(orphanID.uuidString).path))
+
+        let stagedFile = fm.temporaryDirectory.appendingPathComponent("nova_staged_\(UUID().uuidString).pdf")
+        try Data("PDF-BYTES".utf8).write(to: stagedFile)
+        manager.completeRecoveredBackgroundFile(
+            forDownloadID: activeID,
+            stagedTempFile: stagedFile,
+            suggestedFilename: "manual.pdf"
+        )
+        XCTAssertEqual(manager.items.first?.state, .completed)
+        XCTAssertNotNil(manager.localFileURL(for: manager.items[0]))
+        XCTAssertFalse(fm.fileExists(atPath: partsDir.appendingPathComponent("\(activeID.uuidString).resume").path))
+    }
+
     func testPasswordCredentialNormalizesDomain() {
         let cred = PasswordCredential(
             domain: "https://www.github.com/login",
@@ -119,17 +299,22 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertEqual(cred.username, "abraham")
     }
 
-    func testPageTranslatorBatchingAndTaggedParsing() {
+    func testPageTranslatorBatchingTaggedParsingAndLocalCatalog() {
         let nodes = [
             TranslationTextNode(id: 0, text: "Welcome to NOVA"),
             TranslationTextNode(id: 1, text: "Fast browsing for iPad")
         ]
-        let batches = PageTranslatorService.makeBatches(from: nodes, maxCharsPerBatch: 1400, maxItemsPerBatch: 20)
+        let batches = PageTranslatorService.makeBatches(from: nodes, maxCharsPerBatch: 1800, maxItemsPerBatch: 30)
         XCTAssertEqual(batches.count, 1)
 
         let simulatedResponse = "[NVX_0] Bienvenido a NOVA\n[ NVX_1 ] Navegación rápida para iPad"
         let parsed = PageTranslatorService.parseTaggedTranslations(simulatedResponse, expectedIDs: [0, 1])
         XCTAssertEqual(parsed[0], "Bienvenido a NOVA")
         XCTAssertEqual(parsed[1], "Navegación rápida para iPad")
+
+        XCTAssertEqual(PageTranslatorService.lookupLocalCatalog("Add to Cart", targetLanguageCode: "es"), "Agregar al carrito")
+        XCTAssertEqual(PageTranslatorService.lookupLocalCatalog("  Buy Now ", targetLanguageCode: "es"), "Comprar ahora")
+        XCTAssertEqual(PageTranslatorService.lookupLocalCatalog("Accept All", targetLanguageCode: "es"), "Aceptar todo")
+        XCTAssertNil(PageTranslatorService.lookupLocalCatalog("Add to Cart", targetLanguageCode: "en"))
     }
 }

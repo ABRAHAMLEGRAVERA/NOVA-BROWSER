@@ -144,22 +144,54 @@ enum FilterListParser {
         )
     }
 
+    static func essentialServiceSafeguards() -> [ContentBlockerRule] {
+        // One rule per host without regex alternation (|), preserving WebKit WKContentRuleListStore compatibility.
+        let subdomainHosts: Set<String> = ["gstatic.com", "googleusercontent.com", "recaptcha.net"]
+        var patterns: [String] = []
+        let allHosts = BrowserIdentity.loginHosts + BrowserIdentity.essentialServiceHosts
+        for host in allHosts {
+            let escaped = NSRegularExpression.escapedPattern(for: host)
+            if subdomainHosts.contains(host) {
+                patterns.append("^https?://([a-z0-9-]+\\.)*\(escaped)/")
+            } else {
+                patterns.append("^https?://\(escaped)/")
+            }
+        }
+        patterns.append("^https?://www\\.google\\.com/recaptcha/")
+
+        return patterns.map { pattern in
+            ContentBlockerRule(
+                trigger: ContentBlockerRule.Trigger(
+                    urlFilter: pattern,
+                    urlFilterIsCaseSensitive: nil,
+                    loadType: nil,
+                    resourceType: nil,
+                    ifDomain: nil,
+                    unlessDomain: nil
+                ),
+                action: ContentBlockerRule.Action(type: "ignore-previous-rules", selector: nil)
+            )
+        }
+    }
+
     static func buildFinalEncodedJSON(
         baseRules: [ContentBlockerRule],
         extraRules: [ContentBlockerRule],
         whitelistedDomains: [String]
     ) throws -> (data: Data, ruleCount: Int) {
         var combined: [ContentBlockerRule] = []
-        combined.reserveCapacity(min(baseRules.count + extraRules.count + 4, maxCompiledRulesForLegacyiPad))
+        let essentialSafeguards = essentialServiceSafeguards()
 
         // Separate ignore-previous-rules safeguards from baseRules so safeguards always remain near the end.
         let baseBlocking = baseRules.filter { $0.action.type != "ignore-previous-rules" }
         let baseSafeguards = baseRules.filter { $0.action.type == "ignore-previous-rules" }
 
-        let extraLimit = max(0, maxCompiledRulesForLegacyiPad - baseBlocking.count - baseSafeguards.count - 2)
+        let extraLimit = max(0, maxCompiledRulesForLegacyiPad - baseBlocking.count - baseSafeguards.count - essentialSafeguards.count - 2)
+        combined.reserveCapacity(min(baseRules.count + extraRules.count + essentialSafeguards.count + 2, maxCompiledRulesForLegacyiPad))
         combined.append(contentsOf: baseBlocking)
         combined.append(contentsOf: extraRules.prefix(extraLimit))
         combined.append(contentsOf: baseSafeguards)
+        combined.append(contentsOf: essentialSafeguards)
 
         let normalizedWhitelist = whitelistedDomains
             .map { URLResolver.normalizeDomainString($0) }
@@ -196,7 +228,11 @@ enum FilterListParser {
     static func isProtectedVideoDomain(_ domain: String) -> Bool {
         let protected = [
             "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com",
-            "ggpht.com", "vimeo.com", "vimeocdn.com", "jwpcdn.com", "twitch.tv"
+            "ggpht.com", "vimeo.com", "vimeocdn.com", "jwpcdn.com", "jwpsrv.com",
+            "jwplatform.com", "jwplayer.com", "twitch.tv", "dailymotion.com",
+            "dmcdn.net", "cloudflarestream.com", "videodelivery.net", "streamable.com",
+            "wistia.com", "vidyard.com", "voe.sx", "mp4upload.com",
+            "akamaized.net", "b-cdn.net", "bunnycdn.com"
         ]
         return protected.contains { domain == $0 || domain.hasSuffix(".\($0)") }
     }

@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import WebKit
 
 enum DownloadState: Codable, Equatable {
@@ -108,10 +109,11 @@ struct DownloadItem: Identifiable, Codable, Equatable {
     }
 
     var canPause: Bool {
-        state == .downloading
+        state == .downloading && !sourceURLString.hasPrefix("blob:")
     }
 
     var canResume: Bool {
+        guard !sourceURLString.hasPrefix("blob:") else { return false }
         switch state {
         case .paused:
             return true
@@ -194,6 +196,8 @@ private final class SegmentedDownloadEngine: NSObject, URLSessionDataDelegate {
         config.httpMaximumConnectionsPerHost = 8
         config.timeoutIntervalForRequest = 30
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
         return URLSession(configuration: config, delegate: self, delegateQueue: queue)
     }()
 
@@ -211,7 +215,14 @@ private final class SegmentedDownloadEngine: NSObject, URLSessionDataDelegate {
         super.init()
     }
 
-    func startBatch(id: UUID, url: URL, filename: String, totalBytes: Int64, segments: [DownloadSegment]) {
+    func startBatch(
+        id: UUID,
+        url: URL,
+        filename: String,
+        totalBytes: Int64,
+        segments: [DownloadSegment],
+        headers: [String: String]
+    ) {
         queue.addOperation { [weak self] in
             guard let self = self else { return }
             let jobDir = self.partsDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
@@ -239,6 +250,9 @@ private final class SegmentedDownloadEngine: NSObject, URLSessionDataDelegate {
 
                 var req = URLRequest(url: url)
                 req.setValue(self.userAgent, forHTTPHeaderField: "User-Agent")
+                for (field, value) in headers {
+                    req.setValue(value, forHTTPHeaderField: field)
+                }
                 req.setValue("bytes=\(resumeOffset)-\(seg.endByte)", forHTTPHeaderField: "Range")
 
                 let task = self.session.dataTask(with: req)
@@ -368,6 +382,7 @@ private final class SegmentedDownloadEngine: NSObject, URLSessionDataDelegate {
         let filename = batch.filename
         let totalExpected = batch.totalBytes
         let count = batch.segments.count
+        let segmentsSnapshot = batch.segments
         let jobDir = partsDirectory.appendingPathComponent(id.uuidString, isDirectory: true)
         batches.removeValue(forKey: id)
 
@@ -393,9 +408,24 @@ private final class SegmentedDownloadEngine: NSObject, URLSessionDataDelegate {
                 self.onReadyMergedFile?(id, tempMerged, filename, totalExpected)
             } catch {
                 try? FileManager.default.removeItem(at: tempMerged)
-                self.onFailed?(id, batch.segments, error.localizedDescription)
+                self.onFailed?(id, segmentsSnapshot, error.localizedDescription)
             }
         }
+    }
+}
+
+private final class BlobStreamWriter {
+    let downloadID: UUID
+    let tempFileURL: URL
+    let filename: String
+    let fileHandle: FileHandle
+    var writtenBytes: Int64 = 0
+
+    init(downloadID: UUID, tempFileURL: URL, filename: String, fileHandle: FileHandle) {
+        self.downloadID = downloadID
+        self.tempFileURL = tempFileURL
+        self.filename = filename
+        self.fileHandle = fileHandle
     }
 }
 
@@ -407,27 +437,46 @@ final class DownloadManager: NSObject, ObservableObject {
     private let partsDirectory: URL
     private let indexURL: URL
 
-    private static let safariUA = "Mozilla/5.0 (iPad; CPU OS 15_8 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.6 Mobile/15E148 Safari/604.1"
+    static let backgroundSessionIdentifier = "com.novabrowser.bgdownloads"
     private static let maxThreadsPerDownload = 4
     private static let minBytesForSegmentation: Int64 = 524_288
+    private static let maxBlobDownloadBytes: Int64 = 150 * 1024 * 1024
 
     private var wkDownloads: [UUID: WKDownload] = [:]
     private var wkDownloadIDs: [ObjectIdentifier: UUID] = [:]
     private var wkProgressObservations: [UUID: NSKeyValueObservation] = [:]
     private weak var lastWKWebView: WKWebView?
+    var webViewProvider: (() -> WKWebView?)?
 
     private var urlSessionTasks: [UUID: URLSessionDownloadTask] = [:]
     private var urlTaskIDs: [Int: UUID] = [:]
+    private var requestHeadersByDownloadID: [UUID: [String: String]] = [:]
     private var singleSpeedTrackers: [UUID: (time: CFAbsoluteTime, bytes: Int64)] = [:]
     private var probeTasks: [UUID: Task<Void, Never>] = [:]
+    private var blobWriters: [String: BlobStreamWriter] = [:]
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
 
     private let segmentedEngine: SegmentedDownloadEngine
 
-    private lazy var urlSession: URLSession = {
+    private lazy var probeURLSession: URLSession = {
         let config = URLSessionConfiguration.default
-        config.httpMaximumConnectionsPerHost = 8
-        config.timeoutIntervalForRequest = 30
+        config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForRequest = 15
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
+        return URLSession(configuration: config)
+    }()
+
+    private lazy var backgroundDownloadSession: URLSession = {
+        let config = URLSessionConfiguration.background(withIdentifier: Self.backgroundSessionIdentifier)
+        config.sessionSendsLaunchEvents = true
+        config.isDiscretionary = false
+        config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForRequest = 45
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.allowsExpensiveNetworkAccess = true
+        config.allowsConstrainedNetworkAccess = true
         return URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }()
 
@@ -435,19 +484,89 @@ final class DownloadManager: NSObject, ObservableObject {
         items.filter { $0.state == .downloading }.count
     }
 
-    override init() {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        self.downloadsDirectory = docs.appendingPathComponent("Descargas", isDirectory: true)
-        self.partsDirectory = downloadsDirectory.appendingPathComponent(".parts", isDirectory: true)
-        self.indexURL = downloadsDirectory.appendingPathComponent(".downloads_index.json")
-        self.segmentedEngine = SegmentedDownloadEngine(partsDirectory: partsDirectory, userAgent: Self.safariUA)
+    func prepareForBackgroundExecution() {
+        savePersistedDownloads()
+        guard activeDownloadsCount > 0 else {
+            endBackgroundTaskIfNeeded()
+            return
+        }
+        guard backgroundTaskID == .invalid else { return }
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "NOVADownloads") { [weak self] in
+            Task { @MainActor in
+                // Pause active multi-thread segmented jobs cleanly on 30s expiration so partial segments remain resumable
+                if let self = self {
+                    let segmentedIDs = self.items
+                        .filter { $0.state == .downloading && ($0.segments?.isEmpty == false) }
+                        .map(\.id)
+                    for segID in segmentedIDs {
+                        self.pauseDownload(id: segID)
+                    }
+                    self.savePersistedDownloads()
+                    self.endBackgroundTaskIfNeeded()
+                }
+            }
+        }
+    }
+
+    func endBackgroundTaskIfNeeded() {
+        if backgroundTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTaskID)
+            backgroundTaskID = .invalid
+        }
+    }
+
+    init(downloadsDirectory: URL? = nil, enableBackgroundSession: Bool = true) {
+        let baseDir: URL
+        if let custom = downloadsDirectory {
+            baseDir = custom
+        } else {
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            baseDir = docs.appendingPathComponent("Descargas", isDirectory: true)
+        }
+        self.downloadsDirectory = baseDir
+        self.partsDirectory = baseDir.appendingPathComponent(".parts", isDirectory: true)
+        self.indexURL = baseDir.appendingPathComponent(".downloads_index.json")
+        self.segmentedEngine = SegmentedDownloadEngine(
+            partsDirectory: partsDirectory,
+            userAgent: BrowserIdentity.downloadUserAgent
+        )
         super.init()
 
-        try? FileManager.default.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: self.downloadsDirectory, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: partsDirectory, withIntermediateDirectories: true)
         bindSegmentedEngineCallbacks()
         loadPersistedDownloads()
+        cleanupOrphanParts()
+        if enableBackgroundSession {
+            _ = backgroundDownloadSession
+            reconnectBackgroundTasks()
+        }
+    }
+
+    private func reconnectBackgroundTasks() {
+        backgroundDownloadSession.getAllTasks { [weak self] tasks in
+            let downloadTasks = tasks.compactMap { $0 as? URLSessionDownloadTask }
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                var changed = false
+                for task in downloadTasks {
+                    guard let desc = task.taskDescription,
+                          let id = UUID(uuidString: desc) else { continue }
+                    self.urlSessionTasks[id] = task
+                    self.urlTaskIDs[task.taskIdentifier] = id
+                    if let idx = self.items.firstIndex(where: { $0.id == id }),
+                       self.items[idx].state != .completed,
+                       task.state == .running || task.state == .suspended {
+                        self.items[idx].state = .downloading
+                        changed = true
+                    }
+                }
+                if changed {
+                    self.savePersistedDownloads()
+                }
+            }
+        }
     }
 
     private func bindSegmentedEngineCallbacks() {
@@ -480,6 +599,7 @@ final class DownloadManager: NSObject, ObservableObject {
                 do {
                     try FileManager.default.moveItem(at: tempURL, to: dest)
                     self.cleanupParts(for: id)
+                    self.requestHeadersByDownloadID.removeValue(forKey: id)
                     if let i = self.items.firstIndex(where: { $0.id == id }) {
                         self.items[i].filename = dest.lastPathComponent
                         self.items[i].localFilename = dest.lastPathComponent
@@ -531,6 +651,11 @@ final class DownloadManager: NSObject, ObservableObject {
         if let webView = webView {
             self.lastWKWebView = webView
         }
+        let urlString = initialURL?.absoluteString ?? ""
+        if !urlString.isEmpty && items.contains(where: { $0.state == .downloading && $0.sourceURLString == urlString }) {
+            download.cancel { _ in }
+            return
+        }
         let id = UUID()
         let fallbackName = initialURL?.lastPathComponent.isEmpty == false
             ? (initialURL?.lastPathComponent ?? "archivo")
@@ -538,7 +663,7 @@ final class DownloadManager: NSObject, ObservableObject {
         let item = DownloadItem(
             id: id,
             filename: fallbackName,
-            sourceURLString: initialURL?.absoluteString ?? "",
+            sourceURLString: urlString,
             state: .downloading,
             supportsResume: true,
             activeConnections: 1
@@ -564,16 +689,131 @@ final class DownloadManager: NSObject, ObservableObject {
         wkProgressObservations[id] = observation
     }
 
-    // MARK: - Fast Multi-Thread Direct Downloads
+    // MARK: - Chunked Blob Download Support (blob: links)
 
-    func startDirectDownload(url: URL, suggestedFilename: String? = nil) {
+    func handleBlobMessage(_ body: [String: Any]) {
+        guard let action = body["action"] as? String,
+              let token = body["token"] as? String else { return }
+
+        switch action {
+        case "start":
+            let rawName = (body["filename"] as? String) ?? "archivo"
+            let sourceURL = (body["url"] as? String) ?? "blob:local"
+            let expectedSize = (body["totalBytes"] as? NSNumber)?.int64Value ?? 0
+            guard expectedSize <= Self.maxBlobDownloadBytes else {
+                let id = UUID()
+                let item = DownloadItem(
+                    id: id,
+                    filename: sanitizeFilename(rawName),
+                    sourceURLString: sourceURL,
+                    totalBytes: expectedSize,
+                    state: .failed("El archivo blob supera el límite seguro (150 MB) para iPad")
+                )
+                items.insert(item, at: 0)
+                savePersistedDownloads()
+                return
+            }
+
+            let id = UUID()
+            let cleanName = sanitizeFilename(rawName)
+            let tempURL = partsDirectory.appendingPathComponent("blob_\(id.uuidString).part")
+            FileManager.default.createFile(atPath: tempURL.path, contents: nil)
+            guard let handle = try? FileHandle(forWritingTo: tempURL) else { return }
+
+            let item = DownloadItem(
+                id: id,
+                filename: cleanName,
+                sourceURLString: sourceURL,
+                totalBytes: expectedSize,
+                receivedBytes: 0,
+                progress: 0,
+                state: .downloading,
+                supportsResume: false,
+                activeConnections: 1
+            )
+            items.insert(item, at: 0)
+            blobWriters[token] = BlobStreamWriter(downloadID: id, tempFileURL: tempURL, filename: cleanName, fileHandle: handle)
+            savePersistedDownloads()
+
+        case "chunk":
+            guard let writer = blobWriters[token],
+                  let base64 = body["base64"] as? String,
+                  let data = Data(base64Encoded: base64) else { return }
+            if writer.writtenBytes + Int64(data.count) > Self.maxBlobDownloadBytes {
+                failBlobWriter(token: token, message: "El archivo blob supera el límite de 150 MB")
+                return
+            }
+            writer.fileHandle.write(data)
+            writer.writtenBytes += Int64(data.count)
+            if let idx = items.firstIndex(where: { $0.id == writer.downloadID }) {
+                items[idx].receivedBytes = writer.writtenBytes
+                if items[idx].totalBytes > 0 {
+                    items[idx].progress = min(1, Double(writer.writtenBytes) / Double(items[idx].totalBytes))
+                }
+            }
+
+        case "finish":
+            guard let writer = blobWriters.removeValue(forKey: token) else { return }
+            try? writer.fileHandle.synchronize()
+            try? writer.fileHandle.close()
+            let dest = uniqueDestination(for: writer.filename)
+            do {
+                try FileManager.default.moveItem(at: writer.tempFileURL, to: dest)
+                if let idx = items.firstIndex(where: { $0.id == writer.downloadID }) {
+                    items[idx].filename = dest.lastPathComponent
+                    items[idx].localFilename = dest.lastPathComponent
+                    items[idx].totalBytes = writer.writtenBytes
+                    items[idx].receivedBytes = writer.writtenBytes
+                    items[idx].progress = 1.0
+                    items[idx].state = .completed
+                    items[idx].speedBytesPerSecond = 0
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: writer.tempFileURL)
+                if let idx = items.firstIndex(where: { $0.id == writer.downloadID }) {
+                    items[idx].state = .failed(error.localizedDescription)
+                }
+            }
+            savePersistedDownloads()
+
+        case "error":
+            let message = (body["message"] as? String) ?? "No se pudo leer el archivo blob"
+            failBlobWriter(token: token, message: message)
+
+        default:
+            break
+        }
+    }
+
+    private func failBlobWriter(token: String, message: String) {
+        guard let writer = blobWriters.removeValue(forKey: token) else { return }
+        try? writer.fileHandle.close()
+        try? FileManager.default.removeItem(at: writer.tempFileURL)
+        if let idx = items.firstIndex(where: { $0.id == writer.downloadID }) {
+            items[idx].state = .failed(message)
+        }
+        savePersistedDownloads()
+    }
+
+    // MARK: - Fast Multi-Thread + Background Direct Downloads
+
+    func startDirectDownload(
+        url: URL,
+        suggestedFilename: String? = nil,
+        referer: String? = nil,
+        incognito: Bool = false
+    ) {
+        let urlString = url.absoluteString
+        if items.contains(where: { $0.state == .downloading && $0.sourceURLString == urlString }) {
+            return
+        }
         let id = UUID()
         let rawName = suggestedFilename ?? (url.lastPathComponent.isEmpty ? "video.mp4" : url.lastPathComponent)
         let cleanName = sanitizeFilename(rawName)
         let item = DownloadItem(
             id: id,
             filename: cleanName,
-            sourceURLString: url.absoluteString,
+            sourceURLString: urlString,
             state: .downloading,
             supportsResume: false,
             activeConnections: 1
@@ -581,14 +821,26 @@ final class DownloadManager: NSObject, ObservableObject {
         items.insert(item, at: 0)
         savePersistedDownloads()
 
-        probeAndLaunchDownload(id: id, url: url, filename: cleanName)
+        probeAndLaunchDownload(id: id, url: url, filename: cleanName, referer: referer, incognito: incognito)
     }
 
-    private func probeAndLaunchDownload(id: UUID, url: URL, filename: String) {
+    private func probeAndLaunchDownload(
+        id: UUID,
+        url: URL,
+        filename: String,
+        referer: String?,
+        incognito: Bool
+    ) {
         probeTasks[id]?.cancel()
         probeTasks[id] = Task { [weak self] in
             guard let self = self else { return }
-            let probe = await self.probeServerRangeSupport(for: url)
+            var headers = await PrivacyDataManager.cookieHeaderFields(for: url, incognito: incognito)
+            if let referer = referer, !referer.isEmpty {
+                headers["Referer"] = referer
+            }
+            self.requestHeadersByDownloadID[id] = headers
+
+            let probe = await self.probeServerRangeSupport(for: url, headers: headers)
             if Task.isCancelled { return }
 
             guard let idx = self.items.firstIndex(where: { $0.id == id }),
@@ -608,11 +860,18 @@ final class DownloadManager: NSObject, ObservableObject {
                 self.items[idx].activeConnections = threads
                 self.items[idx].segments = segments
                 self.savePersistedDownloads()
-                self.segmentedEngine.startBatch(id: id, url: url, filename: finalName, totalBytes: probe.totalBytes, segments: segments)
+                self.segmentedEngine.startBatch(
+                    id: id,
+                    url: url,
+                    filename: finalName,
+                    totalBytes: probe.totalBytes,
+                    segments: segments,
+                    headers: headers
+                )
             } else {
                 self.items[idx].activeConnections = 1
                 self.savePersistedDownloads()
-                self.launchSingleURLSessionDownload(id: id, url: url)
+                self.launchSingleURLSessionDownload(id: id, url: url, headers: headers)
             }
         }
     }
@@ -623,13 +882,16 @@ final class DownloadManager: NSObject, ObservableObject {
         let suggestedFilename: String?
     }
 
-    private func probeServerRangeSupport(for url: URL) async -> ProbeResult {
+    private func probeServerRangeSupport(for url: URL, headers: [String: String]) async -> ProbeResult {
         var headReq = URLRequest(url: url)
         headReq.httpMethod = "HEAD"
         headReq.timeoutInterval = 10
-        headReq.setValue(Self.safariUA, forHTTPHeaderField: "User-Agent")
+        headReq.setValue(BrowserIdentity.downloadUserAgent, forHTTPHeaderField: "User-Agent")
+        for (field, value) in headers {
+            headReq.setValue(value, forHTTPHeaderField: field)
+        }
 
-        if let (_, resp) = try? await urlSession.data(for: headReq),
+        if let (_, resp) = try? await probeURLSession.data(for: headReq),
            let http = resp as? HTTPURLResponse,
            (200...299).contains(http.statusCode) {
             let acceptRanges = (http.value(forHTTPHeaderField: "Accept-Ranges") ?? "").lowercased().contains("bytes")
@@ -642,10 +904,13 @@ final class DownloadManager: NSObject, ObservableObject {
         var rangeReq = URLRequest(url: url)
         rangeReq.httpMethod = "GET"
         rangeReq.timeoutInterval = 12
-        rangeReq.setValue(Self.safariUA, forHTTPHeaderField: "User-Agent")
+        rangeReq.setValue(BrowserIdentity.downloadUserAgent, forHTTPHeaderField: "User-Agent")
+        for (field, value) in headers {
+            rangeReq.setValue(value, forHTTPHeaderField: field)
+        }
         rangeReq.setValue("bytes=0-0", forHTTPHeaderField: "Range")
 
-        if let (_, resp) = try? await urlSession.data(for: rangeReq),
+        if let (_, resp) = try? await probeURLSession.data(for: rangeReq),
            let http = resp as? HTTPURLResponse {
             if http.statusCode == 206,
                let contentRange = http.value(forHTTPHeaderField: "Content-Range"),
@@ -682,10 +947,14 @@ final class DownloadManager: NSObject, ObservableObject {
         return result
     }
 
-    private func launchSingleURLSessionDownload(id: UUID, url: URL) {
+    private func launchSingleURLSessionDownload(id: UUID, url: URL, headers: [String: String]) {
         var request = URLRequest(url: url)
-        request.setValue(Self.safariUA, forHTTPHeaderField: "User-Agent")
-        let task = urlSession.downloadTask(with: request)
+        request.setValue(BrowserIdentity.downloadUserAgent, forHTTPHeaderField: "User-Agent")
+        for (field, value) in headers {
+            request.setValue(value, forHTTPHeaderField: field)
+        }
+        let task = backgroundDownloadSession.downloadTask(with: request)
+        task.taskDescription = id.uuidString
         urlSessionTasks[id] = task
         urlTaskIDs[task.taskIdentifier] = id
         singleSpeedTrackers[id] = (CFAbsoluteTimeGetCurrent(), 0)
@@ -749,7 +1018,7 @@ final class DownloadManager: NSObject, ObservableObject {
         if item.isWKResumeData,
            let resumeFile = item.resumeDataFilename,
            let data = try? Data(contentsOf: partsDirectory.appendingPathComponent(resumeFile)),
-           let webView = lastWKWebView {
+           let webView = lastWKWebView ?? webViewProvider?() {
             try? FileManager.default.removeItem(at: partsDirectory.appendingPathComponent(resumeFile))
             items[idx].resumeDataFilename = nil
             items[idx].isWKResumeData = false
@@ -765,7 +1034,22 @@ final class DownloadManager: NSObject, ObservableObject {
         if let segments = item.segments, !segments.isEmpty, let url = URL(string: item.sourceURLString), item.totalBytes > 0 {
             items[idx].activeConnections = max(1, segments.filter { !$0.isCompleted }.count)
             savePersistedDownloads()
-            segmentedEngine.startBatch(id: id, url: url, filename: item.filename, totalBytes: item.totalBytes, segments: segments)
+            let cachedHeaders = requestHeadersByDownloadID[id] ?? [:]
+            Task { [weak self] in
+                guard let self = self else { return }
+                let headers = cachedHeaders.isEmpty
+                    ? await PrivacyDataManager.cookieHeaderFields(for: url, incognito: false)
+                    : cachedHeaders
+                self.requestHeadersByDownloadID[id] = headers
+                self.segmentedEngine.startBatch(
+                    id: id,
+                    url: url,
+                    filename: item.filename,
+                    totalBytes: item.totalBytes,
+                    segments: segments,
+                    headers: headers
+                )
+            }
             return
         }
 
@@ -775,7 +1059,8 @@ final class DownloadManager: NSObject, ObservableObject {
             items[idx].resumeDataFilename = nil
             savePersistedDownloads()
 
-            let task = urlSession.downloadTask(withResumeData: data)
+            let task = backgroundDownloadSession.downloadTask(withResumeData: data)
+            task.taskDescription = id.uuidString
             urlSessionTasks[id] = task
             urlTaskIDs[task.taskIdentifier] = id
             singleSpeedTrackers[id] = (CFAbsoluteTimeGetCurrent(), item.receivedBytes)
@@ -785,7 +1070,7 @@ final class DownloadManager: NSObject, ObservableObject {
 
         if let url = URL(string: item.sourceURLString) {
             savePersistedDownloads()
-            probeAndLaunchDownload(id: id, url: url, filename: item.filename)
+            probeAndLaunchDownload(id: id, url: url, filename: item.filename, referer: nil, incognito: false)
         } else {
             items[idx].state = .failed("Enlace no disponible para reanudar")
             savePersistedDownloads()
@@ -795,6 +1080,7 @@ final class DownloadManager: NSObject, ObservableObject {
     func cancelDownload(id: UUID) {
         probeTasks[id]?.cancel()
         probeTasks.removeValue(forKey: id)
+        requestHeadersByDownloadID.removeValue(forKey: id)
 
         if let wk = wkDownloads.removeValue(forKey: id) {
             wkDownloadIDs.removeValue(forKey: ObjectIdentifier(wk))
@@ -844,6 +1130,29 @@ final class DownloadManager: NSObject, ObservableObject {
         }
         items.removeAll { $0.state == .completed || $0.state == .cancelled || $0.state.isFailed }
         savePersistedDownloads()
+    }
+
+    @discardableResult
+    func cleanupOrphanParts() -> Int {
+        let validIDs = Set(items.filter { $0.state == .paused || $0.state == .downloading }.map { $0.id.uuidString })
+        let validResumeFiles = Set(items.compactMap { $0.resumeDataFilename })
+        guard let entries = try? FileManager.default.contentsOfDirectory(at: partsDirectory, includingPropertiesForKeys: nil) else {
+            return 0
+        }
+        var removed = 0
+        for entry in entries {
+            let name = entry.lastPathComponent
+            if name.hasSuffix(".resume") {
+                if !validResumeFiles.contains(name) {
+                    try? FileManager.default.removeItem(at: entry)
+                    removed += 1
+                }
+            } else if !validIDs.contains(name) {
+                try? FileManager.default.removeItem(at: entry)
+                removed += 1
+            }
+        }
+        return removed
     }
 
     // MARK: - Helpers
@@ -932,7 +1241,12 @@ final class DownloadManager: NSObject, ObservableObject {
         loaded = loaded.compactMap { item in
             var copy = item
             if copy.state == .downloading {
-                copy.state = (copy.segments != nil || copy.resumeDataFilename != nil || copy.supportsResume) ? .paused : .cancelled
+                if copy.sourceURLString.hasPrefix("blob:") {
+                    copy.state = .cancelled
+                } else {
+                    // Preserve as paused until reconnectBackgroundTasks() confirms if URLSession background task is still running
+                    copy.state = .paused
+                }
             }
             copy.speedBytesPerSecond = 0
             if copy.state == .completed, localFileURL(for: copy) == nil {
@@ -941,6 +1255,42 @@ final class DownloadManager: NSObject, ObservableObject {
             return copy
         }
         items = loaded
+    }
+
+    func completeRecoveredBackgroundFile(
+        forDownloadID id: UUID,
+        stagedTempFile: URL,
+        suggestedFilename: String?
+    ) {
+        urlSessionTasks.removeValue(forKey: id)
+        singleSpeedTrackers.removeValue(forKey: id)
+        requestHeadersByDownloadID.removeValue(forKey: id)
+
+        guard let idx = items.firstIndex(where: { $0.id == id }) else {
+            try? FileManager.default.removeItem(at: stagedTempFile)
+            return
+        }
+
+        let targetName = suggestedFilename ?? items[idx].filename
+        let dest = uniqueDestination(for: targetName)
+        do {
+            try FileManager.default.moveItem(at: stagedTempFile, to: dest)
+            cleanupParts(for: id)
+            items[idx].filename = dest.lastPathComponent
+            items[idx].localFilename = dest.lastPathComponent
+            items[idx].progress = 1.0
+            items[idx].state = .completed
+            items[idx].speedBytesPerSecond = 0
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
+               let size = attrs[.size] as? Int64 {
+                items[idx].totalBytes = size
+                items[idx].receivedBytes = size
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: stagedTempFile)
+            items[idx].state = .failed(error.localizedDescription)
+        }
+        savePersistedDownloads()
     }
 
     private func savePersistedDownloads() {
@@ -1031,8 +1381,11 @@ extension DownloadManager: URLSessionDownloadDelegate {
         totalBytesExpectedToWrite: Int64
     ) {
         let taskID = downloadTask.taskIdentifier
+        let fallbackID = downloadTask.taskDescription.flatMap(UUID.init(uuidString:))
         Task { @MainActor in
-            guard let id = self.urlTaskIDs[taskID] else { return }
+            guard let id = self.urlTaskIDs[taskID] ?? fallbackID else { return }
+            self.urlTaskIDs[taskID] = id
+            self.urlSessionTasks[id] = downloadTask
             let fraction = totalBytesExpectedToWrite > 0
                 ? Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
                 : 0
@@ -1046,6 +1399,7 @@ extension DownloadManager: URLSessionDownloadDelegate {
         didFinishDownloadingTo location: URL
     ) {
         let taskID = downloadTask.taskIdentifier
+        let fallbackID = downloadTask.taskDescription.flatMap(UUID.init(uuidString:))
         let suggested = downloadTask.response?.suggestedFilename
         let tempCopy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         var stagedToTemp = (try? FileManager.default.moveItem(at: location, to: tempCopy)) != nil
@@ -1054,39 +1408,19 @@ extension DownloadManager: URLSessionDownloadDelegate {
         }
 
         Task { @MainActor in
-            guard let id = self.urlTaskIDs.removeValue(forKey: taskID) else {
+            guard let id = self.urlTaskIDs.removeValue(forKey: taskID) ?? fallbackID else {
                 try? FileManager.default.removeItem(at: tempCopy)
                 return
             }
-            self.urlSessionTasks.removeValue(forKey: id)
-            self.singleSpeedTrackers.removeValue(forKey: id)
-            guard let idx = self.items.firstIndex(where: { $0.id == id }) else {
+            guard stagedToTemp else {
                 try? FileManager.default.removeItem(at: tempCopy)
+                if let idx = self.items.firstIndex(where: { $0.id == id }) {
+                    self.items[idx].state = .failed("No se pudo guardar el archivo temporal")
+                    self.savePersistedDownloads()
+                }
                 return
             }
-
-            let targetName = suggested ?? self.items[idx].filename
-            let dest = self.uniqueDestination(for: targetName)
-            do {
-                guard stagedToTemp else {
-                    throw NSError(domain: "NOVADownload", code: -1, userInfo: [NSLocalizedDescriptionKey: "No se pudo guardar el archivo temporal"])
-                }
-                try FileManager.default.moveItem(at: tempCopy, to: dest)
-                self.cleanupParts(for: id)
-                self.items[idx].filename = dest.lastPathComponent
-                self.items[idx].localFilename = dest.lastPathComponent
-                self.items[idx].progress = 1.0
-                self.items[idx].state = .completed
-                self.items[idx].speedBytesPerSecond = 0
-                if let attrs = try? FileManager.default.attributesOfItem(atPath: dest.path),
-                   let size = attrs[.size] as? Int64 {
-                    self.items[idx].totalBytes = size
-                    self.items[idx].receivedBytes = size
-                }
-            } catch {
-                self.items[idx].state = .failed(error.localizedDescription)
-            }
-            self.savePersistedDownloads()
+            self.completeRecoveredBackgroundFile(forDownloadID: id, stagedTempFile: tempCopy, suggestedFilename: suggested)
         }
     }
 
@@ -1097,8 +1431,9 @@ extension DownloadManager: URLSessionDownloadDelegate {
     ) {
         guard let error = error else { return }
         let taskID = task.taskIdentifier
+        let fallbackID = task.taskDescription.flatMap(UUID.init(uuidString:))
         Task { @MainActor in
-            guard let id = self.urlTaskIDs.removeValue(forKey: taskID) else { return }
+            guard let id = self.urlTaskIDs.removeValue(forKey: taskID) ?? fallbackID else { return }
             self.urlSessionTasks.removeValue(forKey: id)
             self.singleSpeedTrackers.removeValue(forKey: id)
             if let idx = self.items.firstIndex(where: { $0.id == id }) {
@@ -1116,6 +1451,15 @@ extension DownloadManager: URLSessionDownloadDelegate {
                     self.items[idx].state = .failed(error.localizedDescription)
                 }
                 self.savePersistedDownloads()
+            }
+        }
+    }
+
+    nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+        let identifier = session.configuration.identifier ?? Self.backgroundSessionIdentifier
+        Task { @MainActor in
+            if let handler = AppDelegate.consumeBackgroundCompletionHandler(forIdentifier: identifier) {
+                handler()
             }
         }
     }

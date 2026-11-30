@@ -28,6 +28,14 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>NOVA Browser necesita acceso a la cámara solo cuando autorices a un sitio web a usarla.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>NOVA Browser necesita acceso al micrófono solo cuando autorices a un sitio web a usarlo.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>NOVA Browser solo comparte tu ubicación con un sitio web cuando lo autorizas expresamente.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>NOVA Browser necesita permiso para guardar imágenes y vídeos descargados en tu fototeca.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoadsInWebContent</key>
