@@ -1,3 +1,4 @@
+import WebKit
 import XCTest
 @testable import NOVABrowser
 
@@ -94,6 +95,7 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertTrue(parsed.adDomains.contains("popads.net"))
         XCTAssertFalse(parsed.adDomains.contains("googlevideo.com"))
         XCTAssertFalse(parsed.rules.contains { $0.action.selector?.contains(":has(") == true })
+        XCTAssertTrue(parsed.rules.allSatisfy { !$0.trigger.urlFilter.contains("|") })
         XCTAssertTrue(FilterListParser.isProtectedVideoDomain("cdn.cloudflarestream.com"))
         XCTAssertTrue(FilterListParser.isProtectedVideoDomain("dailymotion.com"))
         XCTAssertTrue(FilterListParser.isProtectedVideoDomain("jwpcdn.com"))
@@ -151,6 +153,42 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertEqual(decoded.first?.action.type, "block")
         XCTAssertEqual(decoded.last?.action.type, "ignore-previous-rules")
         XCTAssertEqual(decoded.last?.trigger.ifDomain, ["*ejemplo.com"])
+    }
+
+    func testWebKitCompilesBundledBlocklistAndSafeguards() throws {
+        guard let url = Bundle.main.url(forResource: "default_blocklist", withExtension: "json")
+                ?? Bundle(for: NOVABrowserTests.self).url(forResource: "default_blocklist", withExtension: "json") else {
+            XCTFail("Missing default_blocklist.json in host app bundle")
+            return
+        }
+        let data = try Data(contentsOf: url)
+        let decoded = try JSONDecoder().decode([ContentBlockerRule].self, from: data)
+        XCTAssertFalse(decoded.isEmpty)
+        XCTAssertTrue(decoded.allSatisfy { !$0.trigger.urlFilter.contains("|") })
+
+        let built = try FilterListParser.buildFinalEncodedJSON(
+            baseRules: decoded,
+            extraRules: [],
+            whitelistedDomains: ["example.com"]
+        )
+        guard let encoded = String(data: built.data, encoding: .utf8) else {
+            XCTFail("Failed to encode final rule list JSON")
+            return
+        }
+
+        let expectation = expectation(description: "WKContentRuleList compiles default_blocklist without disjunction errors")
+        let identifier = "nova-test-\(UUID().uuidString)"
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: identifier,
+            encodedContentRuleList: encoded
+        ) { list, error in
+            XCTAssertNil(error, "WebKit compilation failed: \(error?.localizedDescription ?? "unknown")")
+            XCTAssertNotNil(list)
+            WKContentRuleListStore.default().removeContentRuleList(forIdentifier: identifier) { _ in
+                expectation.fulfill()
+            }
+        }
+        wait(for: [expectation], timeout: 10.0)
     }
 
     func testPersistenceStoreNeverSavesIncognitoTabs() {
@@ -265,7 +303,9 @@ final class NOVABrowserTests: XCTestCase {
             supportsResume: true,
             resumeDataFilename: "\(activeID.uuidString).resume"
         )
-        let indexData = try JSONEncoder().encode([pausedItem])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let indexData = try encoder.encode([pausedItem])
         try indexData.write(to: tempDir.appendingPathComponent(".downloads_index.json"))
 
         try Data("keep".utf8).write(to: partsDir.appendingPathComponent("\(activeID.uuidString).resume"))
@@ -273,6 +313,7 @@ final class NOVABrowserTests: XCTestCase {
         try fm.createDirectory(at: partsDir.appendingPathComponent(orphanID.uuidString, isDirectory: true), withIntermediateDirectories: true)
 
         let manager = DownloadManager(downloadsDirectory: tempDir, enableBackgroundSession: false)
+        XCTAssertEqual(manager.items.count, 1)
         XCTAssertTrue(fm.fileExists(atPath: partsDir.appendingPathComponent("\(activeID.uuidString).resume").path))
         XCTAssertFalse(fm.fileExists(atPath: partsDir.appendingPathComponent("\(orphanID.uuidString).resume").path))
         XCTAssertFalse(fm.fileExists(atPath: partsDir.appendingPathComponent(orphanID.uuidString).path))
@@ -284,8 +325,12 @@ final class NOVABrowserTests: XCTestCase {
             stagedTempFile: stagedFile,
             suggestedFilename: "manual.pdf"
         )
-        XCTAssertEqual(manager.items.first?.state, .completed)
-        XCTAssertNotNil(manager.localFileURL(for: manager.items[0]))
+        guard let recovered = manager.items.first else {
+            XCTFail("Expected recovered download item in manager.items")
+            return
+        }
+        XCTAssertEqual(recovered.state, .completed)
+        XCTAssertNotNil(manager.localFileURL(for: recovered))
         XCTAssertFalse(fm.fileExists(atPath: partsDir.appendingPathComponent("\(activeID.uuidString).resume").path))
     }
 

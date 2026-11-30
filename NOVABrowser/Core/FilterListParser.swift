@@ -83,13 +83,21 @@ enum FilterListParser {
             return nil
         }
 
+        if pathPart.contains("|") || pathPart.contains("{") || pathPart.contains("}") {
+            return nil
+        }
+
         let escapedDomain = NSRegularExpression.escapedPattern(for: domainPart)
-        var regex = "^https?://([a-z0-9-]+\\.)*\(escapedDomain)(:|/|$)"
+        var regex = "^https?://([a-z0-9-]+\\.)*\(escapedDomain)[:/]"
         if !pathPart.isEmpty {
             let cleanPath = pathPart.replacingOccurrences(of: "*", with: ".*")
             guard isSafeASCII(cleanPath) else { return nil }
             let escapedPath = escapePathExceptWildcard(pathPart)
-            regex = "^https?://([a-z0-9-]+\\.)*\(escapedDomain)\(escapedPath)"
+            if pathPart.hasPrefix("/") || pathPart.hasPrefix(":") {
+                regex = "^https?://([a-z0-9-]+\\.)*\(escapedDomain)\(escapedPath)"
+            } else {
+                regex = "^https?://([a-z0-9-]+\\.)*\(escapedDomain)[:/?]\(escapedPath)"
+            }
         }
 
         let trigger = ContentBlockerRule.Trigger(
