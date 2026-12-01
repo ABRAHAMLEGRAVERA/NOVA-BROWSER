@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>es</string>
 	<key>CFBundleDisplayName</key>
-	<string>NOVA Browser</string>
+	<string>Brisavio</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.0</string>
+	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>LSRequiresIPhoneOS</key>
@@ -29,13 +29,13 @@
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>NOVA Browser necesita acceso a la cámara solo cuando autorices a un sitio web a usarla.</string>
+	<string>Brisavio necesita acceso a la cámara solo cuando autorices a un sitio web a usarla.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>NOVA Browser necesita acceso al micrófono solo cuando autorices a un sitio web a usarlo.</string>
+	<string>Brisavio necesita acceso al micrófono solo cuando autorices a un sitio web a usarlo.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>NOVA Browser solo comparte tu ubicación con un sitio web cuando lo autorizas expresamente.</string>
+	<string>Brisavio solo comparte tu ubicación con un sitio web cuando lo autorizas expresamente.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>NOVA Browser necesita permiso para guardar imágenes y vídeos descargados en tu fototeca.</string>
+	<string>Brisavio necesita permiso para guardar imágenes y vídeos descargados en tu fototeca.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoadsInWebContent</key>

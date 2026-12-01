@@ -31,9 +31,7 @@ struct SettingsView: View {
     @State private var exportedLogItem: ExportedLogItem? = nil
 
     private var appVersionText: String {
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
-        return "\(version) (\(build))"
+        AppIdentity.formattedVersion
     }
 
     var body: some View {
@@ -122,7 +120,7 @@ struct SettingsView: View {
                 // 3. Privacidad y seguridad
                 Section(
                     header: Text("Privacidad y seguridad"),
-                    footer: Text("Las contraseñas se cifran en el Llavero de iOS. Si un sitio no admite HTTPS, NOVA vuelve a HTTP automáticamente y muestra «No seguro» en la barra.")
+                    footer: Text("Las contraseñas se cifran en el Llavero de iOS. Si un sitio no admite HTTPS, \(AppIdentity.displayName) vuelve a HTTP automáticamente y muestra «No seguro» en la barra.")
                 ) {
                     Toggle("Actualizar HTTP a HTTPS automáticamente", isOn: Binding(
                         get: { viewModel.settings.upgradeHTTPToHTTPS },
@@ -215,7 +213,7 @@ struct SettingsView: View {
                 // 5. Descargas
                 Section(
                     header: Text("Descargas"),
-                    footer: Text("Los archivos descargados se guardan en Archivos > En mi iPad > NOVA Browser > Descargas.")
+                    footer: Text("Los archivos descargados se guardan en \(AppIdentity.filesFolderDisplayPath).")
                 ) {
                     HStack {
                         Text("Descargas activas")
@@ -367,7 +365,7 @@ struct SettingsView: View {
                     HStack {
                         Text("Aplicación")
                         Spacer()
-                        Text("NOVA Browser")
+                        Text(AppIdentity.displayName)
                             .foregroundColor(.secondary)
                     }
                     HStack {
@@ -393,7 +391,7 @@ struct SettingsView: View {
                 // 9. Aislamiento de scripts (diagnóstico)
                 Section(
                     header: Text("Aislamiento de scripts (diagnóstico)"),
-                    footer: Text("Permite activar o desactivar por separado cada módulo inyectado de NOVA para aislar fallos en sitios concretos.")
+                    footer: Text("Permite activar o desactivar por separado cada módulo inyectado de \(AppIdentity.displayName) para aislar fallos en sitios concretos.")
                 ) {
                     Toggle("Scripts de YouTube", isOn: Binding(
                         get: { viewModel.settings.enableYouTubeScripts },
@@ -477,7 +475,7 @@ struct SettingsView: View {
                 case .clearPasswords:
                     return Alert(
                         title: Text("¿Borrar contraseñas?"),
-                        message: Text("Se eliminarán todas las contraseñas guardadas en el Llavero de NOVA."),
+                        message: Text("Se eliminarán todas las contraseñas guardadas en el Llavero de \(AppIdentity.displayName)."),
                         primaryButton: .destructive(Text("Borrar todas")) {
                             viewModel.passwordStore.deleteAllCredentials()
                             viewModel.showToast("Contraseñas eliminadas")

@@ -45,7 +45,9 @@ final class AdBlockQuickFilter {
             return false
         }
         guard let targetHost = url.host?.lowercased() else { return false }
-        if Self.isTrustedAuthDomain(targetHost) || FilterListParser.isProtectedVideoDomain(targetHost) {
+        if Self.isTrustedAuthDomain(targetHost)
+            || BrowserIdentity.isSensitiveAuthOrAIHost(targetHost)
+            || FilterListParser.isProtectedVideoDomain(targetHost) {
             return false
         }
         return Self.matchesBlockedDomainSet(targetHost, domainSet: domainSet)
@@ -66,7 +68,9 @@ final class AdBlockQuickFilter {
             // Allow blank popups opened by OAuth flows (e.g. Sign in with Google) that populate location asynchronously
             return false
         }
-        if Self.isTrustedAuthDomain(host) || FilterListParser.isProtectedVideoDomain(host) {
+        if Self.isTrustedAuthDomain(host)
+            || BrowserIdentity.isSensitiveAuthOrAIHost(host)
+            || FilterListParser.isProtectedVideoDomain(host) {
             return false
         }
         if Self.matchesBlockedDomainSet(host, domainSet: domainSet) {
@@ -187,6 +191,22 @@ final class AdBlockerEngine: ObservableObject {
         }
     }
 
+    func protectionSummary(for host: String?, whitelistedDomains: [String]) -> String {
+        if case .disabled = status {
+            return "Escudo desactivado globalmente"
+        }
+        if isDomainWhitelisted(host, whitelistedDomains: whitelistedDomains) {
+            return "Sitio en lista blanca temporal"
+        }
+        if let host = host, BrowserIdentity.isSensitiveAuthOrAIHost(host) {
+            return "Modo compatible para acceso seguro"
+        }
+        if metadata.compiledRuleCount > 0 {
+            return "Protección activa (\(metadata.compiledRuleCount) reglas)"
+        }
+        return "Protección activa"
+    }
+
     func shouldBlockNavigationURL(_ url: URL, currentHost: String?, whitelistedDomains: [String], enabled: Bool) -> Bool {
         quickFilter.update(enabled: enabled, whitelistedDomains: whitelistedDomains, blockedDomains: blockedDomainSet)
         return quickFilter.shouldBlockNavigationURL(url, currentHost: currentHost, isMainFrame: false)
@@ -208,7 +228,7 @@ final class AdBlockerEngine: ObservableObject {
         lastUpdateMessage = nil
 
         var request = URLRequest(url: sourceURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 18)
-        request.setValue("NOVABrowser/1.0 (iPadOS)", forHTTPHeaderField: "User-Agent")
+        request.setValue(AppIdentity.userAgentProductToken, forHTTPHeaderField: "User-Agent")
 
         URLSession.shared.dataTask(with: request) { [weak self] data, response, error in
             guard let self = self else { return }

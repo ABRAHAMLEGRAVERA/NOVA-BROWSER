@@ -565,8 +565,32 @@ final class WebViewPool {
             if (window.__novaVideoEarly) return;
             window.__novaVideoEarly = true;
 
+            function isSensitiveEarlyHost() {
+                var h = (location.hostname || '').toLowerCase();
+                var list = [
+                    'accounts.google.com', 'accounts.youtube.com', 'myaccount.google.com',
+                    'appleid.apple.com', 'idmsa.apple.com', 'login.microsoftonline.com',
+                    'login.live.com', 'login.microsoft.com',
+                    'auth.openai.com', 'auth0.openai.com', 'auth0.com',
+                    'challenges.cloudflare.com', 'turnstile.cloudflare.com',
+                    'recaptcha.net', 'hcaptcha.com',
+                    'chatgpt.com', 'chat.openai.com', 'drive.google.com', 'docs.google.com'
+                ];
+                for (var i = 0; i < list.length; i++) {
+                    if (h === list[i] || h.endsWith('.' + list[i])) return true;
+                }
+                return false;
+            }
+            var isPopupOrAuthContext = false;
             try {
-                if (\(blobCaptureFlag) && window.top === window.self) {
+                isPopupOrAuthContext = !!window.opener
+                    || /auth|oauth|login|signin/i.test(window.name || '')
+                    || /\\/(oauth|authorize|signin|login|auth)\\b/i.test(location.pathname || '');
+            } catch (e) {}
+            var skipPrototypeOverrides = isSensitiveEarlyHost() || isPopupOrAuthContext;
+
+            try {
+                if (\(blobCaptureFlag) && window.top === window.self && !skipPrototypeOverrides) {
                     var blobRegistry = new Map();
                     var trackedBytes = 0;
                     var maxTrackedTotalBytes = 64 * 1024 * 1024;
@@ -636,7 +660,7 @@ final class WebViewPool {
             } catch (e) {}
 
             try {
-                if (typeof Document !== 'undefined') {
+                if (!skipPrototypeOverrides && typeof Document !== 'undefined') {
                     if (!document.fullscreenEnabled) {
                         Object.defineProperty(Document.prototype, 'fullscreenEnabled', {
                             get: function() { return true; },
@@ -713,8 +737,10 @@ final class WebViewPool {
             }
 
             try {
-                Element.prototype.requestFullscreen = novaEnterFullscreen;
-                Element.prototype.webkitRequestFullscreen = novaEnterFullscreen;
+                if (!skipPrototypeOverrides) {
+                    Element.prototype.requestFullscreen = novaEnterFullscreen;
+                    Element.prototype.webkitRequestFullscreen = novaEnterFullscreen;
+                }
             } catch (e) {}
 
             window.__novaEnterVideoFullscreen = function() {
@@ -847,7 +873,11 @@ final class WebViewPool {
 
             var isTopFrame = (window.top === window.self);
             var isPopupWindow = false;
-            try { isPopupWindow = !!window.opener; } catch (e) {}
+            try {
+                isPopupWindow = !!window.opener
+                    || /auth|oauth|login|signin/i.test(window.name || '')
+                    || /\\/(oauth|authorize|signin|login|auth)\\b/i.test(location.pathname || '');
+            } catch (e) {}
             if (isPopupWindow) {
                 return;
             }
@@ -899,6 +929,42 @@ final class WebViewPool {
             }
 
             var host = (location.hostname || '').toLowerCase();
+            var sensitiveEndHosts = [
+                'accounts.google.com', 'accounts.youtube.com', 'myaccount.google.com',
+                'appleid.apple.com', 'idmsa.apple.com', 'login.microsoftonline.com',
+                'login.live.com', 'login.microsoft.com',
+                'auth.openai.com', 'auth0.openai.com', 'auth0.com',
+                'challenges.cloudflare.com', 'turnstile.cloudflare.com',
+                'recaptcha.net', 'hcaptcha.com',
+                'chatgpt.com', 'chat.openai.com', 'drive.google.com', 'docs.google.com'
+            ];
+            var isSensitiveHost = false;
+            for (var sIdx = 0; sIdx < sensitiveEndHosts.length; sIdx++) {
+                if (host === sensitiveEndHosts[sIdx] || host.endsWith('.' + sensitiveEndHosts[sIdx])) {
+                    isSensitiveHost = true;
+                    break;
+                }
+            }
+            var isGoogleSearch = isTopFrame
+                && /(^|\\.)google\\.[a-z.]+$/i.test(host)
+                && !/^(drive|docs|accounts|myaccount|mail|calendar|meet|sheets|slides|forms|admin|console|cloud|workspace|play|maps|translate)\\.google\\./i.test(host);
+
+            if (isGoogleSearch && !document.getElementById('brisavio-google-portrait-css')) {
+                var gpStyle = document.createElement('style');
+                gpStyle.id = 'brisavio-google-portrait-css';
+                gpStyle.textContent = [
+                    '@media (max-width: 920px) {',
+                    '  html, body { max-width: 100% !important; overflow-x: hidden !important; box-sizing: border-box !important; }',
+                    '  #searchform, #topabar, #appbar, #cnt, #rcnt, #center_col, #main, #botstuff, #footcnt {',
+                    '    max-width: 100% !important; width: auto !important; min-width: 0 !important;',
+                    '    margin-left: 0 !important; margin-right: 0 !important; box-sizing: border-box !important;',
+                    '  }',
+                    '  #rcnt, #center_col, #topabar { padding-left: 14px !important; padding-right: 14px !important; }',
+                    '}'
+                ].join('\\n');
+                (document.head || document.documentElement).appendChild(gpStyle);
+            }
+
             var isYouTube = \(ytFlag) && (host === 'www.youtube.com' || host === 'm.youtube.com' || host === 'youtube.com') && isTopFrame;
 
             if (\(perfFlag) && isYouTube) {
@@ -1042,6 +1108,7 @@ final class WebViewPool {
 
             var lastSweepAt = 0;
             function sweepAdContainers(force) {
+                if (isSensitiveHost) return;
                 if (!(window.__novaFlags && window.__novaFlags.adBlocker)) return;
                 var now = Date.now();
                 if (!force && (now - lastSweepAt) < 1800) return;
@@ -1673,7 +1740,7 @@ final class WebViewPool {
                             var parent = node.parentElement;
                             if (!parent) continue;
                             if (skipTags[parent.tagName]) continue;
-                            if (parent.closest && parent.closest('.notranslate, [contenteditable="true"], #nova-yt-bottom-bar, svg')) continue;
+                            if (parent.closest && parent.closest('.notranslate, [contenteditable="true"], [aria-hidden="true"], #nova-yt-bottom-bar, svg, .material-icons, .material-symbols-outlined, .material-symbols-rounded, .fa, .fas, .far, .fab')) continue;
                             var raw = node.nodeValue || '';
                             var trimmed = raw.trim();
                             if (trimmed.length < 2 || trimmed.length > 800) continue;
@@ -1695,7 +1762,7 @@ final class WebViewPool {
                         var controls = document.querySelectorAll('input[type="submit"][value], input[type="button"][value], input[placeholder], textarea[placeholder]');
                         for (var k = 0; k < controls.length && entries.length < 600; k++) {
                             var ctrl = controls[k];
-                            if (ctrl.closest && ctrl.closest('.notranslate, #nova-yt-bottom-bar')) continue;
+                            if (ctrl.closest && ctrl.closest('.notranslate, [aria-hidden="true"], #nova-yt-bottom-bar')) continue;
                             if ((ctrl.type === 'submit' || ctrl.type === 'button') && ctrl.value) {
                                 var vTrim = ctrl.value.trim();
                                 if (vTrim.length >= 2 && vTrim.length <= 200 && /[a-zA-Z\\u00C0-\\u024F]/.test(vTrim)) {
@@ -1837,6 +1904,28 @@ final class WebViewPool {
             }, 900);
             document.addEventListener('loadedmetadata', reportVideoState, true);
             document.addEventListener('playing', reportVideoState, true);
+            window.addEventListener('pagehide', function() {
+                try {
+                    if (window.__novaYTInterval) {
+                        clearInterval(window.__novaYTInterval);
+                        window.__novaYTInterval = null;
+                    }
+                    clearTimeout(window.__novaShortsScrollTimer);
+                    clearTimeout(window.__novaTransDebounce);
+                    if (window.__novaTransObserver) {
+                        window.__novaTransObserver.disconnect();
+                        window.__novaTransObserver = null;
+                    }
+                    if (typeof observedShortsObservers !== 'undefined' && Array.isArray(observedShortsObservers)) {
+                        for (var i = 0; i < observedShortsObservers.length; i++) {
+                            if (observedShortsObservers[i] && observedShortsObservers[i].obs) {
+                                observedShortsObservers[i].obs.disconnect();
+                            }
+                        }
+                        observedShortsObservers = [];
+                    }
+                } catch (e) {}
+            }, { passive: true });
         })();
         """
         return WKUserScript(source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: false)

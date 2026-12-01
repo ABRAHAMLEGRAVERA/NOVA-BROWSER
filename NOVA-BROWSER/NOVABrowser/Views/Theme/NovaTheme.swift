@@ -103,31 +103,59 @@ extension Color {
     }
 }
 
-struct NovaStarShape: Shape {
+struct BrisavioWingShape: Shape {
     func path(in rect: CGRect) -> Path {
-        let center = CGPoint(x: rect.midX, y: rect.midY)
-        let outer = min(rect.width, rect.height) * 0.48
-        let inner = outer * 0.28
+        let w = rect.width
+        let h = rect.height
         var path = Path()
-        for i in 0..<8 {
-            let angle = (Double(i) * .pi / 4.0) - (.pi / 2.0)
-            let radius = (i % 2 == 0) ? outer : inner
-            let point = CGPoint(
-                x: center.x + CGFloat(cos(angle)) * radius,
-                y: center.y + CGFloat(sin(angle)) * radius
-            )
-            if i == 0 {
-                path.move(to: point)
-            } else {
-                path.addLine(to: point)
-            }
-        }
+
+        // Upper dynamic wing ribbon
+        path.move(to: CGPoint(x: w * 0.10, y: h * 0.30))
+        path.addCurve(
+            to: CGPoint(x: w * 0.92, y: h * 0.14),
+            control1: CGPoint(x: w * 0.36, y: h * 0.10),
+            control2: CGPoint(x: w * 0.66, y: h * 0.10)
+        )
+        path.addCurve(
+            to: CGPoint(x: w * 0.38, y: h * 0.44),
+            control1: CGPoint(x: w * 0.72, y: h * 0.32),
+            control2: CGPoint(x: w * 0.56, y: h * 0.40)
+        )
         path.closeSubpath()
+
+        // Middle thrust ribbon
+        path.move(to: CGPoint(x: w * 0.14, y: h * 0.54))
+        path.addCurve(
+            to: CGPoint(x: w * 0.88, y: h * 0.40),
+            control1: CGPoint(x: w * 0.40, y: h * 0.40),
+            control2: CGPoint(x: w * 0.68, y: h * 0.38)
+        )
+        path.addCurve(
+            to: CGPoint(x: w * 0.36, y: h * 0.66),
+            control1: CGPoint(x: w * 0.68, y: h * 0.56),
+            control2: CGPoint(x: w * 0.52, y: h * 0.64)
+        )
+        path.closeSubpath()
+
+        // Lower swift tail ribbon
+        path.move(to: CGPoint(x: w * 0.22, y: h * 0.78))
+        path.addCurve(
+            to: CGPoint(x: w * 0.78, y: h * 0.66),
+            control1: CGPoint(x: w * 0.44, y: h * 0.68),
+            control2: CGPoint(x: w * 0.62, y: h * 0.66)
+        )
+        path.addCurve(
+            to: CGPoint(x: w * 0.34, y: h * 0.88),
+            control1: CGPoint(x: w * 0.60, y: h * 0.80),
+            control2: CGPoint(x: w * 0.46, y: h * 0.86)
+        )
+        path.closeSubpath()
+
         return path
     }
 }
 
-struct NovaEmblemView: View {
+struct BrisavioEmblemView: View {
     var size: CGFloat = 44
     var accent: Color
 
@@ -136,22 +164,29 @@ struct NovaEmblemView: View {
             RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
                 .fill(
                     LinearGradient(
-                        colors: [Color(hex: "#1C1C1E"), Color(hex: "#0A84FF").opacity(0.65)],
+                        colors: [Color(hex: "#0A2463"), Color(hex: "#1E60D5"), Color(hex: "#0D1B2A")],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
                 .frame(width: size, height: size)
+                .overlay(
+                    RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                        .stroke(Color.white.opacity(0.18), lineWidth: 0.8)
+                )
 
-            NovaStarShape()
+            BrisavioWingShape()
                 .fill(
                     LinearGradient(
-                        colors: [Color.white, accent],
+                        colors: [Color.white, accent.opacity(0.95), Color(hex: "#60A5FA")],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
-                .frame(width: size * 0.72, height: size * 0.72)
+                .frame(width: size * 0.70, height: size * 0.70)
         }
+        .shadow(color: accent.opacity(0.24), radius: 8, x: 0, y: 4)
     }
 }
+
+typealias NovaEmblemView = BrisavioEmblemView

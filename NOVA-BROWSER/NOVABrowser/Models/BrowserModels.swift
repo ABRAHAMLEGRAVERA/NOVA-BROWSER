@@ -72,7 +72,7 @@ enum HomePageMode: String, CaseIterable, Codable, Identifiable {
 
     var displayName: String {
         switch self {
-        case .novaStart: return "Página de inicio NOVA"
+        case .novaStart: return "Página de inicio Brisavio"
         case .customURL: return "URL personalizada"
         }
     }

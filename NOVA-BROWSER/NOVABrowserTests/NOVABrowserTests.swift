@@ -129,10 +129,11 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertTrue(filters.contains { $0.contains("accounts\\.google\\.com") })
         XCTAssertTrue(filters.contains { $0.contains("gstatic\\.com") })
         XCTAssertTrue(filters.contains { $0.contains("chatgpt\\.com") })
-        XCTAssertTrue(filters.contains { $0.contains("openai\\.com") })
+        XCTAssertTrue(filters.contains { $0.contains("api\\.openai\\.com") })
         XCTAssertTrue(filters.contains { $0.contains("auth\\.openai\\.com") })
         XCTAssertTrue(filters.contains { $0.contains("oaistatic\\.com") })
-        XCTAssertTrue(filters.contains { $0.contains("cloudflare\\.com") })
+        XCTAssertTrue(filters.contains { $0.contains("challenges\\.cloudflare\\.com") })
+        XCTAssertTrue(filters.contains { $0.contains("turnstile\\.cloudflare\\.com") })
     }
 
     func testAdBlockQuickFilterProtectsAuthAndMatchesRegistrableSuffix() {
@@ -149,6 +150,7 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertTrue(quick.shouldBlockNavigationURL(URL(string: "https://connect.facebook.com/pixel")!, currentHost: "example.com", isMainFrame: false))
         XCTAssertTrue(quick.shouldBlockNavigationURL(URL(string: "https://www.paypal.com/pixel")!, currentHost: "example.com", isMainFrame: false))
         XCTAssertFalse(quick.shouldBlockNavigationURL(URL(string: "https://accounts.google.com/o/oauth2/v2/auth")!, currentHost: "example.com", isMainFrame: false))
+        XCTAssertFalse(quick.shouldBlockNavigationURL(URL(string: "https://challenges.cloudflare.com/cdn-cgi/challenge")!, currentHost: "chatgpt.com", isMainFrame: false))
         XCTAssertFalse(quick.shouldBlockNavigationURL(URL(string: "https://drive.google.com/file/d/123")!, currentHost: nil, isMainFrame: true))
     }
 
@@ -516,7 +518,8 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertNotNil(exportURL)
         if let exportURL = exportURL {
             let content = try String(contentsOf: exportURL, encoding: .utf8)
-            XCTAssertTrue(content.contains("NOVA BROWSER"))
+            XCTAssertTrue(content.contains(AppIdentity.displayName.uppercased()))
+            XCTAssertTrue(content.contains(AppIdentity.formattedVersion))
             XCTAssertTrue(content.contains("SyntaxError"))
             XCTAssertTrue(content.contains("auto_reload"))
             XCTAssertFalse(content.contains("secret=123"))
@@ -539,7 +542,11 @@ final class NOVABrowserTests: XCTestCase {
 
         XCTAssertTrue(BrowserIdentity.looksLikeUnsupportedModernJS("SyntaxError: Invalid regular expression: invalid group specifier name"))
         XCTAssertTrue(BrowserIdentity.looksLikeUnsupportedModernJS("TypeError: Object.hasOwn is not a function"))
+        XCTAssertTrue(BrowserIdentity.looksLikeUnsupportedModernJS("ReferenceError: Can't find variable: globalThis"))
         XCTAssertFalse(BrowserIdentity.looksLikeUnsupportedModernJS("The request timed out."))
+        XCTAssertTrue(BrowserIdentity.isSensitiveAuthOrAIHost("challenges.cloudflare.com"))
+        XCTAssertTrue(BrowserIdentity.isSensitiveAuthOrAIHost("chatgpt.com"))
+        XCTAssertFalse(BrowserIdentity.isSensitiveAuthOrAIHost("doubleclick.net"))
     }
 
     @MainActor
@@ -587,5 +594,41 @@ final class NOVABrowserTests: XCTestCase {
         vm.showUncleanExitAlert = true
         vm.acknowledgeUncleanExitAlert()
         XCTAssertFalse(vm.showUncleanExitAlert)
+    }
+
+    @MainActor
+    func testAppIdentityDiskSpaceAndAtomicBatchCloseTabs() {
+        XCTAssertFalse(AppIdentity.displayName.isEmpty)
+        XCTAssertFalse(AppIdentity.formattedVersion.isEmpty)
+        XCTAssertTrue(AppIdentity.filesFolderDisplayPath.contains(AppIdentity.displayName))
+
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("brisavio_batch_test_\(UUID().uuidString)")
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let dl = DownloadManager(downloadsDirectory: tempDir, enableBackgroundSession: false)
+        XCTAssertTrue(dl.hasSufficientDiskSpace(forExpectedBytes: 1024))
+        XCTAssertFalse(dl.hasSufficientDiskSpace(forExpectedBytes: Int64.max / 2))
+
+        let store = PersistenceStore(directory: tempDir)
+        let logger = NovaDiagnosticsLogger(directory: tempDir, registerMetricKit: false)
+        let vm = BrowserViewModel(store: store, prepareAdBlocker: false, diagnosticsLogger: logger)
+
+        let t1 = vm.activeTabID
+        vm.navigate(to: URL(string: "https://example.com/1")!, in: t1)
+        vm.createNewTab(url: URL(string: "https://example.com/2"), isIncognito: false, select: true)
+        let t2 = vm.activeTabID
+        vm.createNewTab(url: URL(string: "https://example.com/3"), isIncognito: false, select: true)
+        let t3 = vm.activeTabID
+
+        vm.closeTabs(Set([t1, t2]))
+        XCTAssertEqual(vm.tabs.count, 1)
+        XCTAssertEqual(vm.activeTabID, t3)
+        XCTAssertEqual(vm.recentlyClosedTabs.count, 2)
+        XCTAssertEqual(vm.toastMessage, "2 pestañas cerradas")
+
+        vm.closeTabs(Set([t3]))
+        XCTAssertEqual(vm.tabs.count, 1)
+        XCTAssertTrue(vm.activeTab.isStartPage)
     }
 }

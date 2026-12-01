@@ -41,7 +41,7 @@ struct DownloadsSheetView: View {
 
                 Section(
                     header: Text("Descarga rápida multihilo (tipo IDM)"),
-                    footer: Text("Divide archivos grandes en hasta 4 conexiones paralelas cuando el servidor admite Range. Las descargas de un solo flujo continúan en segundo plano al salir de NOVA; las descargas multihilo se pausan de forma segura si iPadOS cierra el tiempo de segundo plano para conservar los segmentos. Guardado en Archivos > En mi iPad > NOVA Browser > Descargas.")
+                    footer: Text("Divide archivos grandes en hasta 4 conexiones paralelas cuando el servidor admite Range. Las descargas de un solo flujo continúan en segundo plano al salir de \(AppIdentity.displayName); las descargas multihilo se pausan de forma segura si iPadOS cierra el tiempo de segundo plano para conservar los segmentos. Guardado en \(AppIdentity.filesFolderDisplayPath).")
                 ) {
                     HStack(spacing: 8) {
                         TextField("https://ejemplo.com/archivo.mp4", text: $manualURLString)

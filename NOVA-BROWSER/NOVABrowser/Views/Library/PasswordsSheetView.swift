@@ -67,7 +67,7 @@ struct PasswordsManagerListView: View {
                         Text(passwordStore.credentials.isEmpty ? "Aún no hay contraseñas guardadas" : "Sin resultados")
                             .font(.system(size: 14, weight: .medium))
                             .foregroundColor(.secondary)
-                        Text("Al iniciar sesión en cualquier sitio, NOVA te preguntará si deseas guardar tus datos de forma segura.")
+                        Text("Al iniciar sesión en cualquier sitio, \(AppIdentity.displayName) te preguntará si deseas guardar tus datos de forma segura.")
                             .font(.system(size: 12))
                             .foregroundColor(.secondary)
                             .multilineTextAlignment(.center)

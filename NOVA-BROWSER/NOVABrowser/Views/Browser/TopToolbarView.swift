@@ -7,12 +7,17 @@ struct TopToolbarView: View {
     let viewportWidth: CGFloat
     @FocusState.Binding var isAddressFocused: Bool
 
+    private var isUltraNarrowSplit: Bool { viewportWidth < 430 }
     private var isNarrowSplit: Bool { viewportWidth < 540 }
     private var isMediumSplit: Bool { viewportWidth < 760 }
-    private var buttonHitWidth: CGFloat { isNarrowSplit ? 34 : NovaMetrics.minTouchTarget }
+    private var buttonHitWidth: CGFloat {
+        if isUltraNarrowSplit { return 36 }
+        if isNarrowSplit { return 40 }
+        return NovaMetrics.minTouchTarget
+    }
 
     var body: some View {
-        HStack(spacing: isNarrowSplit ? 2 : 6) {
+        HStack(spacing: isUltraNarrowSplit ? 2 : (isNarrowSplit ? 4 : 6)) {
             // Left Safari-style navigation cluster
             HStack(spacing: 0) {
                 ToolbarIconButton(
@@ -176,9 +181,9 @@ struct TopToolbarView: View {
                     .accessibilityLabel(viewModel.activeTab.isLoading ? "Detener carga" : "Recargar página")
                 }
             }
-            .padding(.horizontal, 10)
-            .frame(height: NovaMetrics.addressBarHeight)
-            .frame(maxWidth: 560)
+            .padding(.horizontal, isUltraNarrowSplit ? 8 : 10)
+            .frame(height: NovaMetrics.toolbarHeight - 16)
+            .frame(minWidth: isUltraNarrowSplit ? 120 : 180, maxWidth: 560)
             .background(palette.addressBarBackground)
             .overlay(
                 Capsule()
@@ -186,10 +191,11 @@ struct TopToolbarView: View {
             )
             .clipShape(Capsule())
             .frame(maxWidth: .infinity)
+            .layoutPriority(1)
 
             // Right utility controls
             HStack(spacing: 0) {
-                if !viewModel.activeTab.isStartPage && viewModel.activeTab.hasVideoOnPage {
+                if !viewModel.activeTab.isStartPage && viewModel.activeTab.hasVideoOnPage && !isUltraNarrowSplit {
                     ToolbarIconButton(
                         systemName: "pip.enter",
                         accessibilityLabel: "Ventana flotante (Picture in Picture)",
@@ -307,6 +313,22 @@ struct TopToolbarView: View {
                     Divider()
 
                     if !viewModel.activeTab.isStartPage {
+                        if viewModel.activeTab.hasVideoOnPage && (isMediumSplit || isUltraNarrowSplit) {
+                            if isUltraNarrowSplit {
+                                Button {
+                                    viewModel.triggerPictureInPicture()
+                                } label: {
+                                    Label("Ventana flotante (PiP)", systemImage: "pip.enter")
+                                }
+                            }
+                            Button {
+                                viewModel.triggerNativeVideoFullscreen()
+                            } label: {
+                                Label("Vídeo en pantalla completa", systemImage: "arrow.up.left.and.arrow.down.right")
+                            }
+                            Divider()
+                        }
+
                         Button {
                             viewModel.toggleBookmarkForActiveTab()
                         } label: {
@@ -422,7 +444,7 @@ struct TopToolbarView: View {
                     Button {
                         viewModel.showSettings = true
                     } label: {
-                        Label("Ajustes de NOVA", systemImage: "gearshape")
+                        Label("Ajustes de \(AppIdentity.displayName)", systemImage: "gearshape")
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -433,6 +455,7 @@ struct TopToolbarView: View {
                 }
                 .accessibilityLabel("Más opciones")
             }
+            .layoutPriority(2)
         }
         .padding(.horizontal, isNarrowSplit ? 6 : 12)
         .frame(height: NovaMetrics.toolbarHeight)

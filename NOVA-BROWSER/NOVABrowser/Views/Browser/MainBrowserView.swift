@@ -232,7 +232,7 @@ struct MainBrowserView: View {
                 )
             case .uncleanExit:
                 return Alert(
-                    title: Text("NOVA se cerró inesperadamente"),
+                    title: Text("\(AppIdentity.displayName) se cerró inesperadamente"),
                     message: Text("Se detectó un cierre inesperado en la sesión anterior. Puedes copiar el registro de actividad para revisarlo o enviarlo."),
                     primaryButton: .default(Text("Copiar registro")) {
                         viewModel.copyBreadcrumbsLog()
@@ -372,7 +372,7 @@ struct MainBrowserView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 24)
 
-                Text("NOVA intentó abrir este sitio mediante una conexión cifrada (HTTPS), pero el servidor no respondió. Continuar mediante HTTP enviará los datos sin cifrado.")
+                Text("\(AppIdentity.displayName) intentó abrir este sitio mediante una conexión cifrada (HTTPS), pero el servidor no respondió. Continuar mediante HTTP enviará los datos sin cifrado.")
                     .font(.system(size: 13.5))
                     .foregroundColor(palette.secondaryText)
                     .multilineTextAlignment(.center)

@@ -34,11 +34,12 @@ struct StartPageView: View {
                             .foregroundColor(palette.secondaryText)
                             .multilineTextAlignment(.center)
                     } else {
-                        NovaEmblemView(size: 52, accent: palette.accent)
-                        Text("NOVA")
-                            .font(.system(size: 24, weight: .bold, design: .rounded))
-                            .tracking(2.5)
+                        BrisavioEmblemView(size: 56, accent: palette.accent)
+                        Text(AppIdentity.displayName)
+                            .font(.system(size: 26, weight: .bold, design: .rounded))
+                            .tracking(1.6)
                             .foregroundColor(palette.primaryText)
+                            .accessibilityAddTraits(.isHeader)
                     }
                 }
                 .padding(.top, 32)

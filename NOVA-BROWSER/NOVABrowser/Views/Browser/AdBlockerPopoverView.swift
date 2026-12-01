@@ -12,11 +12,11 @@ struct AdBlockerPopoverView: View {
                     .foregroundColor(statusColor)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Escudo NOVA")
+                    Text("Escudo \(AppIdentity.displayName)")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(palette.primaryText)
 
-                    Text(statusSubtitle)
+                    Text(viewModel.adBlocker.protectionSummary(for: viewModel.activeTab.currentHost, whitelistedDomains: viewModel.settings.whitelistedDomains))
                         .font(.system(size: 12))
                         .foregroundColor(palette.secondaryText)
                 }

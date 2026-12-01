@@ -235,7 +235,7 @@ final class BrowserViewModel: ObservableObject {
             if powerActivityToken == nil {
                 powerActivityToken = ProcessInfo.processInfo.beginActivity(
                     options: [.userInitiated],
-                    reason: "Active video playback or download in NOVA Browser"
+                    reason: "Active video playback or download in \(AppIdentity.displayName)"
                 )
             }
         } else if let token = powerActivityToken {
@@ -310,6 +310,7 @@ final class BrowserViewModel: ObservableObject {
         initialURL: URL?,
         parentTabID: UUID
     ) {
+        guard !delegate.isClosed else { return }
         closePopupSession()
         let session = WebPopupSession(webView: webView, parentTabID: parentTabID, initialURL: initialURL)
         session.delegateProxy = delegate
@@ -679,7 +680,9 @@ final class BrowserViewModel: ObservableObject {
         }
 
         var headerLines: [String: Any] = [
-            "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0",
+            "appName": AppIdentity.displayName,
+            "appVersion": AppIdentity.marketingVersion,
+            "appBuild": AppIdentity.buildNumber,
             "osVersion": BrowserIdentity.osVersion,
             "availableMemoryBytes": availMem,
             "availableMemoryMB": availMem / (1024 * 1024),
@@ -1467,8 +1470,74 @@ final class BrowserViewModel: ObservableObject {
 
     func closeTabs(_ targetIDs: Set<UUID>) {
         guard !targetIDs.isEmpty else { return }
-        for id in targetIDs where tabs.contains(where: { $0.id == id }) {
-            closeTab(id)
+        let doomedTabs = tabs.filter { targetIDs.contains($0.id) }
+        guard !doomedTabs.isEmpty else { return }
+
+        let activeWasClosed = targetIDs.contains(activeTabID)
+        let activeClosingTab = doomedTabs.first { $0.id == activeTabID }
+        var closedNormalCount = 0
+
+        for tab in doomedTabs.reversed() {
+            if !tab.isIncognito && !tab.isStartPage {
+                var archived = tab
+                archived.isLoading = false
+                archived.errorMessage = nil
+                archived.blankPageSuspected = false
+                recentlyClosedTabs.insert(archived, at: 0)
+                closedNormalCount += 1
+            }
+        }
+        if recentlyClosedTabs.count > 10 {
+            recentlyClosedTabs.removeLast(recentlyClosedTabs.count - 10)
+        }
+
+        tabs.removeAll { targetIDs.contains($0.id) }
+        let remainingIncognito = tabs.filter { $0.isIncognito }.count
+        for tab in doomedTabs {
+            cancelTranslation(for: tab.id)
+            diagnosticsLogger.clearJSErrors(for: tab.id)
+            webViewPool.removeRuntime(for: tab.id, remainingIncognitoCount: remainingIncognito)
+        }
+
+        diagnosticsLogger.recordBreadcrumb(
+            action: "cerrar_lote",
+            rawURL: nil,
+            isIncognito: doomedTabs.allSatisfy { $0.isIncognito },
+            liveWebViewCount: webViewPool.liveWebViewsCount,
+            details: "cerradas=\(doomedTabs.count)"
+        )
+
+        if tabs.isEmpty {
+            let replacement = BrowserTab(title: "Inicio", isDesktopMode: settings.defaultDesktopMode)
+            tabs = [replacement]
+            activeTabID = replacement.id
+        } else if activeWasClosed {
+            if let openerID = activeClosingTab?.openerTabID, tabs.contains(where: { $0.id == openerID }) {
+                activeTabID = openerID
+            } else if let mru = tabs.max(by: { $0.lastAccessedAt < $1.lastAccessedAt }) {
+                activeTabID = mru.id
+            } else {
+                activeTabID = tabs[0].id
+            }
+        }
+
+        webViewPool.markActiveTab(activeTabID)
+        isEditingAddressBar = false
+        syncAddressBarToActiveTab()
+        if activeTab.hasVideoOnPage {
+            AudioSessionController.activatePlayback()
+        } else {
+            AudioSessionController.deactivatePlayback()
+        }
+        refreshSystemPowerActivity()
+        persistTabsSnapshot()
+
+        if doomedTabs.count == 1 && closedNormalCount == 1 {
+            showToast("Pestaña cerrada", actionTitle: "Deshacer") { [weak self] in
+                self?.reopenLastClosedTab()
+            }
+        } else {
+            showToast("\(doomedTabs.count) pestañas cerradas")
         }
     }
 

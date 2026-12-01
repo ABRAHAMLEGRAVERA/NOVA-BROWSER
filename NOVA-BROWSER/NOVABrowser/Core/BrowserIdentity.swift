@@ -131,7 +131,7 @@ enum BrowserIdentity {
         "auth0.com"
     ]
 
-    /// Essential web service hosts protected ONLY in WebKit WKContentRuleList safeguards (never exempted in tracker quickFilter).
+    /// Essential web service hosts protected ONLY in WebKit WKContentRuleList safeguards and prototype isolation.
     static let essentialServiceHosts: [String] = [
         "drive.google.com",
         "docs.google.com",
@@ -139,12 +139,12 @@ enum BrowserIdentity {
         "gstatic.com",
         "googleusercontent.com",
         "recaptcha.net",
+        "hcaptcha.com",
         "chatgpt.com",
         "chat.openai.com",
-        "openai.com",
+        "api.openai.com",
         "oaistatic.com",
         "oaiusercontent.com",
-        "cloudflare.com",
         "challenges.cloudflare.com",
         "turnstile.cloudflare.com"
     ]
@@ -158,6 +158,16 @@ enum BrowserIdentity {
     /// Compatibility wrapper preserving strict login-only semantics.
     static func isAuthenticationHost(_ host: String) -> Bool {
         isLoginHost(host)
+    }
+
+    /// Hosts for OAuth, Turnstile/CAPTCHAs, ChatGPT/OpenAI, and Google Docs/Drive where tracker/prototype overrides stay passive.
+    static func isSensitiveAuthOrAIHost(_ host: String) -> Bool {
+        let clean = URLResolver.normalizeDomainString(host)
+        guard !clean.isEmpty else { return false }
+        if isLoginHost(clean) {
+            return true
+        }
+        return essentialServiceHosts.contains { clean == $0 || clean.hasSuffix(".\($0)") }
     }
 
     static func looksLikeEmbeddedSignInRejection(_ url: URL?) -> Bool {
@@ -244,6 +254,12 @@ enum BrowserIdentity {
             "array.prototype.at",
             "structuredclone",
             "navigator.locks",
+            "abortsignal.timeout",
+            "promise.withresolvers",
+            "globalthis",
+            "replaceall",
+            "can't find variable",
+            "cant find variable",
             "is not a function"
         ]
         return cues.contains { lower.contains($0) }

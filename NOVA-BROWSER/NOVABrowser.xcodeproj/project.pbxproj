@@ -12,6 +12,7 @@
 		EF0C1B19C006FAC65F49F15B /* AdBlockModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58C26906D75DD6601B352D58 /* AdBlockModels.swift */; };
 		C8735D801B0428A62A718906 /* URLResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = B85CCB84FE6B3D9D9B095BB0 /* URLResolver.swift */; };
 		A1B2C3D4E5F60718293A4B02 /* BrowserIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B01 /* BrowserIdentity.swift */; };
+		A1B2C3D4E5F60718293A4B06 /* AppIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B05 /* AppIdentity.swift */; };
 		D1779525D24B0B9811556084 /* FilterListParser.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD6DE44E2A0D50554B061F15 /* FilterListParser.swift */; };
 		F5ADB4772B76EABC1F3F944C /* AdBlockerEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7FFA6B5B012EA4039EEE214 /* AdBlockerEngine.swift */; };
 		B1C2D3E4F5A678901234AB02 /* PageTranslatorService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1C2D3E4F5A678901234AB01 /* PageTranslatorService.swift */; };
@@ -71,6 +72,7 @@
 		58C26906D75DD6601B352D58 /* AdBlockModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AdBlockModels.swift; path = NOVABrowser/Models/AdBlockModels.swift; sourceTree = SOURCE_ROOT; };
 		B85CCB84FE6B3D9D9B095BB0 /* URLResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = URLResolver.swift; path = NOVABrowser/Core/URLResolver.swift; sourceTree = SOURCE_ROOT; };
 		A1B2C3D4E5F60718293A4B01 /* BrowserIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = BrowserIdentity.swift; path = NOVABrowser/Core/BrowserIdentity.swift; sourceTree = SOURCE_ROOT; };
+		A1B2C3D4E5F60718293A4B05 /* AppIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AppIdentity.swift; path = NOVABrowser/Core/AppIdentity.swift; sourceTree = SOURCE_ROOT; };
 		CD6DE44E2A0D50554B061F15 /* FilterListParser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = FilterListParser.swift; path = NOVABrowser/Core/FilterListParser.swift; sourceTree = SOURCE_ROOT; };
 		C7FFA6B5B012EA4039EEE214 /* AdBlockerEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = AdBlockerEngine.swift; path = NOVABrowser/Core/AdBlockerEngine.swift; sourceTree = SOURCE_ROOT; };
 		B1C2D3E4F5A678901234AB01 /* PageTranslatorService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = PageTranslatorService.swift; path = NOVABrowser/Core/PageTranslatorService.swift; sourceTree = SOURCE_ROOT; };
@@ -188,6 +190,7 @@
 			children = (
 				B85CCB84FE6B3D9D9B095BB0 /* URLResolver.swift */,
 				A1B2C3D4E5F60718293A4B01 /* BrowserIdentity.swift */,
+				A1B2C3D4E5F60718293A4B05 /* AppIdentity.swift */,
 				CD6DE44E2A0D50554B061F15 /* FilterListParser.swift */,
 				C7FFA6B5B012EA4039EEE214 /* AdBlockerEngine.swift */,
 				B1C2D3E4F5A678901234AB01 /* PageTranslatorService.swift */,
@@ -451,6 +454,7 @@
 				EF0C1B19C006FAC65F49F15B /* AdBlockModels.swift in Sources */,
 				C8735D801B0428A62A718906 /* URLResolver.swift in Sources */,
 				A1B2C3D4E5F60718293A4B02 /* BrowserIdentity.swift in Sources */,
+				A1B2C3D4E5F60718293A4B06 /* AppIdentity.swift in Sources */,
 				D1779525D24B0B9811556084 /* FilterListParser.swift in Sources */,
 				F5ADB4772B76EABC1F3F944C /* AdBlockerEngine.swift in Sources */,
 				B1C2D3E4F5A678901234AB02 /* PageTranslatorService.swift in Sources */,
@@ -558,7 +562,7 @@
 				ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 14;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = NOVABrowser/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
@@ -566,7 +570,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.0;
+				MARKETING_VERSION = 1.4.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.novabrowser.ipad;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -582,7 +586,7 @@
 				ASSETCATALOG_COMPILER_ACCENT_COLOR_NAME = AccentColor;
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 14;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = NOVABrowser/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
@@ -590,7 +594,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.0;
+				MARKETING_VERSION = 1.4.0;
 				PRODUCT_BUNDLE_IDENTIFIER = com.novabrowser.ipad;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";

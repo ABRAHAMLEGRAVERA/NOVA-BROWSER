@@ -848,6 +848,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
 
         Task { @MainActor [weak self] in
             self?.pendingPopupDelegates.removeValue(forKey: delegateKey)
+            guard !popupDelegate.isClosed else { return }
             self?.viewModel?.presentPopupSession(
                 webView: popupWebView,
                 delegate: popupDelegate,
@@ -888,7 +889,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         completionHandler: @escaping () -> Void
     ) {
         UIWindowScenePresenter.presentJavaScriptAlert(
-            title: frame.request.url?.host ?? "NOVA Browser",
+            title: frame.request.url?.host ?? AppIdentity.displayName,
             message: message,
             registry: pendingPanels,
             completion: completionHandler
@@ -936,6 +937,7 @@ final class PopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
     private var loadingObs: NSKeyValueObservation?
     private var hasCommittedContent: Bool = false
     private var crashTimestamps: [Date] = []
+    private(set) var isClosed: Bool = false
     let pendingPanels = PendingJSPanelRegistry()
 
     init(
@@ -979,6 +981,7 @@ final class PopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func invalidateObservers() {
+        isClosed = true
         pendingPanels.cancelAllPending()
         titleObs?.invalidate()
         urlObs?.invalidate()
@@ -993,6 +996,7 @@ final class PopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func webViewDidClose(_ webView: WKWebView) {
+        isClosed = true
         Task { @MainActor in
             self.viewModel?.closePopupSession()
         }
@@ -1069,7 +1073,7 @@ final class PopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
                     self.viewModel?.closePopupSession()
                     self.viewModel?.openLinkInNewTab(url: url, inheritIncognitoFrom: tabID)
                 }
-            } else {
+            } else if navigationAction.request.httpBody == nil {
                 webView.load(navigationAction.request)
             }
         }
@@ -1214,7 +1218,7 @@ final class PopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
         completionHandler: @escaping () -> Void
     ) {
         UIWindowScenePresenter.presentJavaScriptAlert(
-            title: frame.request.url?.host ?? "NOVA Browser",
+            title: frame.request.url?.host ?? AppIdentity.displayName,
             message: message,
             registry: pendingPanels,
             completion: completionHandler

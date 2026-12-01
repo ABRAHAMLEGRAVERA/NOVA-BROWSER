@@ -482,7 +482,7 @@ final class NovaDiagnosticsLogger: NSObject, MXMetricManagerSubscriber, @uncheck
         lock.unlock()
 
         var lines: [String] = []
-        lines.append("=== REGISTRO DE FALLOS NOVA BROWSER ===")
+        lines.append(AppIdentity.crashHeaderTitle)
         lines.append("Generado: \(isoFormatter.string(from: Date()))")
         lines.append("iPadOS: \(BrowserIdentity.osVersion) | RAM libre actual: \(formatMemoryMB(Self.availableMemoryBytes()))")
         lines.append("Cierre inesperado previo pendiente: \(unclean ? "SÍ" : "NO")")
@@ -524,16 +524,16 @@ final class NovaDiagnosticsLogger: NSObject, MXMetricManagerSubscriber, @uncheck
         let uncleanFlag = didDetectUncleanPreviousExit
         lock.unlock()
 
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
-        let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        let appVersion = AppIdentity.marketingVersion
+        let buildNumber = AppIdentity.buildNumber
         let availBytes = Self.availableMemoryBytes()
 
         var out: [String] = []
         out.append("============================================================")
-        out.append("NOVA BROWSER — REGISTRO DE ACTIVIDAD Y DIAGNÓSTICO (log.txt)")
+        out.append(AppIdentity.diagnosticsBannerTitle)
         out.append("============================================================")
         out.append("Generado: \(isoFormatter.string(from: Date()))")
-        out.append("Versión App: \(appVersion) (\(buildNumber))")
+        out.append("Aplicación: \(AppIdentity.displayName) \(appVersion) (\(buildNumber))")
         out.append("Sistema: iPadOS \(BrowserIdentity.osVersion)")
         out.append("User-Agent real: \(BrowserIdentity.effectiveUserAgent)")
         out.append("RAM disponible proceso: \(formatMemoryMB(availBytes)) (\(availBytes) bytes)")

@@ -338,7 +338,7 @@ struct TabSwitcherView: View {
                                 Image(systemName: tab.isIncognito ? "eye.slash.fill" : (tab.isStartPage ? "sparkles" : "globe"))
                                     .font(.system(size: 26))
                                     .foregroundColor(accentColor.opacity(0.85))
-                                Text(tab.currentHost ?? "Página de inicio NOVA")
+                                Text(tab.currentHost ?? "Página de inicio \(AppIdentity.displayName)")
                                     .font(.system(size: 12))
                                     .foregroundColor(palette.secondaryText)
                                     .lineLimit(1)

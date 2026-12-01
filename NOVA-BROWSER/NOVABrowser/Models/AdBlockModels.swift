@@ -36,7 +36,7 @@ struct FilterListMetadata: Codable, Equatable {
     var usingBundledFallback: Bool
 
     static let initial = FilterListMetadata(
-        sourceName: "NOVA Shield + EasyList",
+        sourceName: "Escudo Brisavio + EasyList",
         sourceURLString: "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext",
         lastUpdated: nil,
         compiledRuleCount: 0,

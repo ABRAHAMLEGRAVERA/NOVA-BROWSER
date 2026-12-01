@@ -518,7 +518,7 @@ final class DownloadManager: NSObject, ObservableObject {
             return
         }
         guard backgroundTaskID == .invalid else { return }
-        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "NOVADownloads") { [weak self] in
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "BrisavioDownloads") { [weak self] in
             Task { @MainActor in
                 // Pause active multi-thread segmented jobs cleanly on 30s expiration so partial segments remain resumable
                 if let self = self {
@@ -672,6 +672,30 @@ final class DownloadManager: NSObject, ObservableObject {
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
 
+    static func availableDiskSpaceBytes(at url: URL? = nil) -> Int64? {
+        let targetURL = url ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        guard let values = try? targetURL.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]) else {
+            return nil
+        }
+        if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        if let standard = values.volumeAvailableCapacity {
+            return Int64(standard)
+        }
+        return nil
+    }
+
+    func hasSufficientDiskSpace(forExpectedBytes expectedBytes: Int64) -> Bool {
+        guard expectedBytes > 0,
+              let available = Self.availableDiskSpaceBytes(at: downloadsDirectory) else {
+            return true
+        }
+        let safetyBuffer: Int64 = 10 * 1024 * 1024
+        return available >= expectedBytes + safetyBuffer
+    }
+
     // MARK: - WKDownload Integration
 
     func attachWKDownload(_ download: WKDownload, initialURL: URL?, webView: WKWebView? = nil) {
@@ -735,6 +759,19 @@ final class DownloadManager: NSObject, ObservableObject {
                     sourceURLString: sourceURL,
                     totalBytes: expectedSize,
                     state: .failed("El archivo blob supera el límite seguro (150 MB) para iPad")
+                )
+                items.insert(item, at: 0)
+                savePersistedDownloads()
+                return
+            }
+            guard hasSufficientDiskSpace(forExpectedBytes: expectedSize) else {
+                let id = UUID()
+                let item = DownloadItem(
+                    id: id,
+                    filename: sanitizeFilename(rawName),
+                    sourceURLString: sourceURL,
+                    totalBytes: expectedSize,
+                    state: .failed("Espacio insuficiente en el iPad para guardar este archivo.")
                 )
                 items.insert(item, at: 0)
                 savePersistedDownloads()
@@ -884,6 +921,12 @@ final class DownloadManager: NSObject, ObservableObject {
 
             if probe.totalBytes > 0 {
                 self.items[idx].totalBytes = probe.totalBytes
+                guard self.hasSufficientDiskSpace(forExpectedBytes: probe.totalBytes) else {
+                    self.items[idx].state = .failed("Espacio insuficiente en el iPad para esta descarga.")
+                    self.items[idx].speedBytesPerSecond = 0
+                    self.savePersistedDownloads()
+                    return
+                }
             }
 
             if probe.acceptsRanges && probe.totalBytes >= Self.minBytesForSegmentation {

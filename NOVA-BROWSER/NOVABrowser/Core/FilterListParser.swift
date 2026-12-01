@@ -158,11 +158,11 @@ enum FilterListParser {
             "gstatic.com",
             "googleusercontent.com",
             "recaptcha.net",
+            "hcaptcha.com",
             "auth0.com",
-            "openai.com",
+            "chatgpt.com",
             "oaistatic.com",
-            "oaiusercontent.com",
-            "cloudflare.com"
+            "oaiusercontent.com"
         ]
         var patterns: [String] = []
         let allHosts = BrowserIdentity.loginHosts + BrowserIdentity.essentialServiceHosts
