@@ -75,11 +75,20 @@ struct MainBrowserView: View {
                         httpFallbackWarningOverlay(candidateURLString: httpCandidate)
                     }
 
+                    // Incompatible WebKit 15 / JS Syntax Notice Banner (non-fatal)
+                    if let unsupportedMsg = viewModel.activeTab.unsupportedWebNotice,
+                       !viewModel.activeTab.isStartPage,
+                       viewModel.activeTab.errorMessage == nil {
+                        unsupportedWebNoticeBanner(unsupportedMsg)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 10)
+                    }
+
                     // Non-intrusive Blank Page Recovery Banner
                     if viewModel.activeTab.blankPageSuspected && !viewModel.activeTab.isStartPage && viewModel.activeTab.errorMessage == nil {
                         blankPageBanner
                             .padding(.horizontal, 16)
-                            .padding(.top, 10)
+                            .padding(.top, viewModel.activeTab.unsupportedWebNotice != nil ? 72 : 10)
                     }
 
                     // Active Translation Status Pill
@@ -110,14 +119,25 @@ struct MainBrowserView: View {
                     if let toast = viewModel.toastMessage {
                         VStack {
                             Spacer()
-                            Text(toast)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 9)
-                                .background(Color.black.opacity(0.84))
-                                .clipShape(Capsule())
-                                .padding(.bottom, 24)
+                            HStack(spacing: 12) {
+                                Text(toast)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundColor(.white)
+
+                                if let actionTitle = viewModel.toastActionTitle {
+                                    Button(actionTitle) {
+                                        viewModel.triggerToastAction()
+                                    }
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(palette.accent)
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                            .background(Color.black.opacity(0.86))
+                            .clipShape(Capsule())
+                            .padding(.bottom, 24)
                         }
                         .transition(.opacity)
                     }
@@ -169,7 +189,9 @@ struct MainBrowserView: View {
             }
             .preferredColorScheme(viewModel.resolvedColorScheme)
         }
-        .sheet(isPresented: $viewModel.showShareSheet) {
+        .sheet(isPresented: $viewModel.showShareSheet, onDismiss: {
+            viewModel.shareFileURL = nil
+        }) {
             if let fileURL = viewModel.shareFileURL {
                 ShareSheetView(activityItems: [fileURL])
             } else if let url = viewModel.activeTab.currentURL {
@@ -186,26 +208,38 @@ struct MainBrowserView: View {
         }
         .alert(item: activeBrowserAlertBinding) { alertType in
             switch alertType {
-            case .translationPrivacy:
+            case .translationPrivacy(let targetLanguage):
                 return Alert(
                     title: Text("Traducir con Google Translate"),
                     message: Text("El texto visible de esta página se enviará al servicio externo de Google Translate para mostrarlo en el idioma seleccionado."),
                     primaryButton: .default(Text("Traducir página")) {
-                        viewModel.confirmTranslationPrivacyAndTranslate()
+                        viewModel.confirmTranslationPrivacyAndTranslate(language: targetLanguage)
                     },
                     secondaryButton: .cancel(Text("Cancelar")) {
                         viewModel.pendingTranslationLanguage = nil
                     }
                 )
-            case .systemBrowserSignIn:
+            case .systemBrowserSignIn(let targetURL):
                 return Alert(
                     title: Text("Inicio de sesión restringido en WebView"),
                     message: Text(viewModel.systemBrowserSignInAlertMessage),
                     primaryButton: .default(Text("Abrir en Safari")) {
-                        viewModel.openPendingSignInInSafari()
+                        viewModel.openPendingSignInInSafari(explicitURL: targetURL)
                     },
                     secondaryButton: .cancel(Text("Cancelar")) {
                         viewModel.pendingSystemBrowserSignInURL = nil
+                    }
+                )
+            case .uncleanExit:
+                return Alert(
+                    title: Text("NOVA se cerró inesperadamente"),
+                    message: Text("Se detectó un cierre inesperado en la sesión anterior. Puedes copiar el registro de actividad para revisarlo o enviarlo."),
+                    primaryButton: .default(Text("Copiar registro")) {
+                        viewModel.copyBreadcrumbsLog()
+                        viewModel.acknowledgeUncleanExitAlert()
+                    },
+                    secondaryButton: .cancel(Text("Cerrar")) {
+                        viewModel.acknowledgeUncleanExitAlert()
                     }
                 )
             }
@@ -213,13 +247,15 @@ struct MainBrowserView: View {
     }
 
     private enum BrowserAlertType: Identifiable {
-        case translationPrivacy
-        case systemBrowserSignIn
+        case translationPrivacy(TranslationLanguage)
+        case systemBrowserSignIn(URL)
+        case uncleanExit
 
-        var id: Int {
+        var id: String {
             switch self {
-            case .translationPrivacy: return 1
-            case .systemBrowserSignIn: return 2
+            case .translationPrivacy(let lang): return "translation-\(lang.rawValue)"
+            case .systemBrowserSignIn(let url): return "signin-\(url.absoluteString)"
+            case .uncleanExit: return "unclean-exit"
             }
         }
     }
@@ -227,11 +263,14 @@ struct MainBrowserView: View {
     private var activeBrowserAlertBinding: Binding<BrowserAlertType?> {
         Binding(
             get: {
-                if viewModel.pendingSystemBrowserSignInURL != nil {
-                    return .systemBrowserSignIn
+                if viewModel.showUncleanExitAlert {
+                    return .uncleanExit
                 }
-                if viewModel.pendingTranslationLanguage != nil {
-                    return .translationPrivacy
+                if let url = viewModel.pendingSystemBrowserSignInURL {
+                    return .systemBrowserSignIn(url)
+                }
+                if let lang = viewModel.pendingTranslationLanguage {
+                    return .translationPrivacy(lang)
                 }
                 return nil
             },
@@ -239,9 +278,72 @@ struct MainBrowserView: View {
                 if newValue == nil {
                     viewModel.pendingSystemBrowserSignInURL = nil
                     viewModel.pendingTranslationLanguage = nil
+                    if viewModel.showUncleanExitAlert {
+                        viewModel.acknowledgeUncleanExitAlert()
+                    }
                 }
             }
         )
+    }
+
+    private func unsupportedWebNoticeBanner(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 16))
+                .foregroundColor(palette.shieldPaused)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Este sitio necesita funciones que iPadOS 15 no ofrece")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(palette.primaryText)
+                    .lineLimit(1)
+                Text(message)
+                    .font(.system(size: 11))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button("Abrir en Safari") {
+                viewModel.openActiveTabInSafari()
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(palette.accent)
+            .foregroundColor(.white)
+            .clipShape(Capsule())
+            .buttonStyle(.plain)
+
+            Button("Diagnóstico") {
+                viewModel.copyPageDiagnostics()
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundColor(palette.accent)
+            .buttonStyle(.plain)
+
+            Button {
+                viewModel.dismissUnsupportedWebNotice()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(palette.secondaryText)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Cerrar aviso de compatibilidad")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .frame(maxWidth: 680)
+        .background(palette.chromeBackground)
+        .overlay(
+            RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous)
+                .stroke(palette.border, lineWidth: 0.8)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous))
+        .shadow(color: Color.black.opacity(0.18), radius: 8, x: 0, y: 3)
     }
 
     private func httpFallbackWarningOverlay(candidateURLString: String) -> some View {

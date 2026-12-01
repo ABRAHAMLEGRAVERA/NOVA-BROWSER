@@ -107,6 +107,7 @@ struct BrowserTab: Identifiable, Codable, Equatable {
     var hasCommittedPage: Bool
     var blankPageSuspected: Bool
     var httpFallbackCandidateURLString: String?
+    var unsupportedWebNotice: String?
     var lastAccessedAt: Date
 
     init(
@@ -132,6 +133,7 @@ struct BrowserTab: Identifiable, Codable, Equatable {
         hasCommittedPage: Bool = false,
         blankPageSuspected: Bool = false,
         httpFallbackCandidateURLString: String? = nil,
+        unsupportedWebNotice: String? = nil,
         lastAccessedAt: Date = Date()
     ) {
         self.id = id
@@ -156,6 +158,7 @@ struct BrowserTab: Identifiable, Codable, Equatable {
         self.hasCommittedPage = hasCommittedPage
         self.blankPageSuspected = blankPageSuspected
         self.httpFallbackCandidateURLString = httpFallbackCandidateURLString
+        self.unsupportedWebNotice = unsupportedWebNotice
         self.lastAccessedAt = lastAccessedAt
     }
 
@@ -220,6 +223,7 @@ struct BrowserTab: Identifiable, Codable, Equatable {
         hasCommittedPage = false
         blankPageSuspected = false
         httpFallbackCandidateURLString = nil
+        unsupportedWebNotice = nil
     }
 
     func encode(to encoder: Encoder) throws {
@@ -321,13 +325,20 @@ struct BrowserSettings: Codable, Equatable {
     var hasSeenTranslationPrivacyNotice: Bool
     var whitelistedDomains: [String]
     var totalBlockedLifetime: Int
+    var enableYouTubeScripts: Bool
+    var enableDynamicTranslator: Bool
+    var enableBlobDownloadCapture: Bool
+    var enablePasswordAutofill: Bool
+    var enableBlankPageDetection: Bool
 
     enum CodingKeys: String, CodingKey {
         case searchEngine, appearanceMode, homePageMode, customHomeURLString,
              defaultDesktopMode, restoreTabsOnLaunch, adBlockerEnabled,
              forceDarkWebPages, videoPerformanceMode, autoSavePasswords,
              upgradeHTTPToHTTPS, defaultTranslationLanguage, siteTranslationLanguages,
-             hasSeenTranslationPrivacyNotice, whitelistedDomains, totalBlockedLifetime
+             hasSeenTranslationPrivacyNotice, whitelistedDomains, totalBlockedLifetime,
+             enableYouTubeScripts, enableDynamicTranslator, enableBlobDownloadCapture,
+             enablePasswordAutofill, enableBlankPageDetection
     }
 
     init(
@@ -346,7 +357,12 @@ struct BrowserSettings: Codable, Equatable {
         siteTranslationLanguages: [String: TranslationLanguage] = [:],
         hasSeenTranslationPrivacyNotice: Bool = false,
         whitelistedDomains: [String],
-        totalBlockedLifetime: Int
+        totalBlockedLifetime: Int,
+        enableYouTubeScripts: Bool = true,
+        enableDynamicTranslator: Bool = true,
+        enableBlobDownloadCapture: Bool = true,
+        enablePasswordAutofill: Bool = true,
+        enableBlankPageDetection: Bool = true
     ) {
         self.searchEngine = searchEngine
         self.appearanceMode = appearanceMode
@@ -364,6 +380,11 @@ struct BrowserSettings: Codable, Equatable {
         self.hasSeenTranslationPrivacyNotice = hasSeenTranslationPrivacyNotice
         self.whitelistedDomains = whitelistedDomains
         self.totalBlockedLifetime = totalBlockedLifetime
+        self.enableYouTubeScripts = enableYouTubeScripts
+        self.enableDynamicTranslator = enableDynamicTranslator
+        self.enableBlobDownloadCapture = enableBlobDownloadCapture
+        self.enablePasswordAutofill = enablePasswordAutofill
+        self.enableBlankPageDetection = enableBlankPageDetection
     }
 
     init(from decoder: Decoder) throws {
@@ -384,6 +405,11 @@ struct BrowserSettings: Codable, Equatable {
         hasSeenTranslationPrivacyNotice = (try? c.decode(Bool.self, forKey: .hasSeenTranslationPrivacyNotice)) ?? false
         whitelistedDomains = (try? c.decode([String].self, forKey: .whitelistedDomains)) ?? []
         totalBlockedLifetime = (try? c.decode(Int.self, forKey: .totalBlockedLifetime)) ?? 0
+        enableYouTubeScripts = (try? c.decode(Bool.self, forKey: .enableYouTubeScripts)) ?? true
+        enableDynamicTranslator = (try? c.decode(Bool.self, forKey: .enableDynamicTranslator)) ?? true
+        enableBlobDownloadCapture = (try? c.decode(Bool.self, forKey: .enableBlobDownloadCapture)) ?? true
+        enablePasswordAutofill = (try? c.decode(Bool.self, forKey: .enablePasswordAutofill)) ?? true
+        enableBlankPageDetection = (try? c.decode(Bool.self, forKey: .enableBlankPageDetection)) ?? true
     }
 
     static let `default` = BrowserSettings(
@@ -402,7 +428,12 @@ struct BrowserSettings: Codable, Equatable {
         siteTranslationLanguages: [:],
         hasSeenTranslationPrivacyNotice: false,
         whitelistedDomains: [],
-        totalBlockedLifetime: 0
+        totalBlockedLifetime: 0,
+        enableYouTubeScripts: true,
+        enableDynamicTranslator: true,
+        enableBlobDownloadCapture: true,
+        enablePasswordAutofill: true,
+        enableBlankPageDetection: true
     )
 }
 

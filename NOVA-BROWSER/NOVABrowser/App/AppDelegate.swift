@@ -66,12 +66,18 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             diskPath: "nova_url_cache"
         )
 
+        NovaDiagnosticsLogger.shared.start()
+
         // Probe real WebKit navigator.userAgent and configure playback category lazily without activating at launch
         Task { @MainActor in
             BrowserIdentity.probeSystemUserAgentIfNeeded()
             AudioSessionController.configureCategoryIfNeeded()
         }
         return true
+    }
+
+    func applicationWillTerminate(_ application: UIApplication) {
+        NovaDiagnosticsLogger.shared.markCleanExit(reason: "applicationWillTerminate", liveWebViewCount: 0)
     }
 
     func application(

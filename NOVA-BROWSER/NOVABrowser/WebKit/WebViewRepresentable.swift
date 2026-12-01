@@ -22,6 +22,58 @@ private final class OnceBox<Value> {
     }
 }
 
+final class PendingJSPanelRegistry {
+    private let lock = NSLock()
+    private var entries: [UUID: (alert: UIAlertController?, dismissHandler: () -> Void)] = [:]
+
+    var count: Int {
+        lock.lock()
+        let c = entries.count
+        lock.unlock()
+        return c
+    }
+
+    func register(alert: UIAlertController?, dismissHandler: @escaping () -> Void) -> UUID {
+        let id = UUID()
+        lock.lock()
+        entries[id] = (alert, dismissHandler)
+        lock.unlock()
+        return id
+    }
+
+    func updateAlert(_ alert: UIAlertController, for id: UUID) {
+        lock.lock()
+        if let existing = entries[id] {
+            entries[id] = (alert, existing.dismissHandler)
+        }
+        lock.unlock()
+    }
+
+    func remove(id: UUID) {
+        lock.lock()
+        entries.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    func cancelAllPending() {
+        lock.lock()
+        let snapshot = Array(entries.values)
+        entries.removeAll()
+        lock.unlock()
+
+        for item in snapshot {
+            item.dismissHandler()
+            if let alert = item.alert {
+                UIWindowScenePresenter.runOnMain {
+                    if alert.presentingViewController != nil && !alert.isBeingDismissed {
+                        alert.dismiss(animated: false)
+                    }
+                }
+            }
+        }
+    }
+}
+
 private enum UIWindowScenePresenter {
     static func topMostViewController() -> UIViewController? {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
@@ -52,18 +104,25 @@ private enum UIWindowScenePresenter {
     static func presentJavaScriptAlert(
         title: String,
         message: String,
+        registry: PendingJSPanelRegistry,
         completion: @escaping () -> Void
     ) {
         let once = OnceBox<Void> { _ in completion() }
+        let token = registry.register(alert: nil) {
+            once.complete(with: ())
+        }
         runOnMain {
             guard let presenter = topMostViewController(), canPresent(from: presenter) else {
+                registry.remove(id: token)
                 once.complete(with: ())
                 return
             }
             let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "Aceptar", style: .default) { _ in
+                registry.remove(id: token)
                 once.complete(with: ())
             })
+            registry.updateAlert(alert, for: token)
             presenter.present(alert, animated: true)
         }
     }
@@ -71,21 +130,29 @@ private enum UIWindowScenePresenter {
     static func presentJavaScriptConfirm(
         title: String,
         message: String,
+        registry: PendingJSPanelRegistry,
         completion: @escaping (Bool) -> Void
     ) {
         let once = OnceBox<Bool>(completion)
+        let token = registry.register(alert: nil) {
+            once.complete(with: false)
+        }
         runOnMain {
             guard let presenter = topMostViewController(), canPresent(from: presenter) else {
+                registry.remove(id: token)
                 once.complete(with: false)
                 return
             }
             let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in
+                registry.remove(id: token)
                 once.complete(with: false)
             })
             alert.addAction(UIAlertAction(title: "Aceptar", style: .default) { _ in
+                registry.remove(id: token)
                 once.complete(with: true)
             })
+            registry.updateAlert(alert, for: token)
             presenter.present(alert, animated: true)
         }
     }
@@ -94,11 +161,16 @@ private enum UIWindowScenePresenter {
         title: String,
         prompt: String,
         defaultText: String?,
+        registry: PendingJSPanelRegistry,
         completion: @escaping (String?) -> Void
     ) {
         let once = OnceBox<String?>(completion)
+        let token = registry.register(alert: nil) {
+            once.complete(with: nil)
+        }
         runOnMain {
             guard let presenter = topMostViewController(), canPresent(from: presenter) else {
+                registry.remove(id: token)
                 once.complete(with: nil)
                 return
             }
@@ -107,11 +179,14 @@ private enum UIWindowScenePresenter {
                 textField.text = defaultText
             }
             alert.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in
+                registry.remove(id: token)
                 once.complete(with: nil)
             })
             alert.addAction(UIAlertAction(title: "Aceptar", style: .default) { _ in
+                registry.remove(id: token)
                 once.complete(with: alert.textFields?.first?.text)
             })
+            registry.updateAlert(alert, for: token)
             presenter.present(alert, animated: true)
         }
     }
@@ -119,11 +194,16 @@ private enum UIWindowScenePresenter {
     static func presentMediaPermissionAlert(
         host: String,
         mediaName: String,
+        registry: PendingJSPanelRegistry,
         decisionHandler: @escaping (WKPermissionDecision) -> Void
     ) {
         let once = OnceBox<WKPermissionDecision>(decisionHandler)
+        let token = registry.register(alert: nil) {
+            once.complete(with: .deny)
+        }
         runOnMain {
             guard let presenter = topMostViewController(), canPresent(from: presenter) else {
+                registry.remove(id: token)
                 once.complete(with: .deny)
                 return
             }
@@ -133,11 +213,14 @@ private enum UIWindowScenePresenter {
                 preferredStyle: .alert
             )
             alert.addAction(UIAlertAction(title: "No permitir", style: .cancel) { _ in
+                registry.remove(id: token)
                 once.complete(with: .deny)
             })
             alert.addAction(UIAlertAction(title: "Permitir", style: .default) { _ in
+                registry.remove(id: token)
                 once.complete(with: .grant)
             })
+            registry.updateAlert(alert, for: token)
             presenter.present(alert, animated: true)
         }
     }
@@ -195,6 +278,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     private var httpFallbackHosts: Set<String> = []
     private var blankCheckToken: UUID?
     private var pendingPopupDelegates: [ObjectIdentifier: PopupWebViewDelegate] = [:]
+    let pendingPanels = PendingJSPanelRegistry()
 
     init(tabID: UUID, viewModel: BrowserViewModel, adBlockFilter: AdBlockQuickFilter) {
         self.tabID = tabID
@@ -290,6 +374,8 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
 
     func invalidateObservers() {
         blankCheckToken = nil
+        pendingPanels.cancelAllPending()
+        pendingPopupDelegates.values.forEach { $0.invalidateObservers() }
         pendingPopupDelegates.removeAll()
         titleObservation?.invalidate()
         urlObservation?.invalidate()
@@ -339,6 +425,24 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
                 if (body["action"] as? String) == "start" {
                     self.viewModel?.showToast("Descargando archivo...")
                 }
+            }
+            return
+        }
+
+        if message.name == "novaJSError",
+           let body = message.body as? [String: Any],
+           let msg = body["message"] as? String {
+            let errType = (body["type"] as? String) ?? "error"
+            let source = body["source"] as? String
+            let line = (body["line"] as? Int) ?? 0
+            Task { @MainActor in
+                self.viewModel?.recordJavaScriptError(
+                    tabID: currentTabID,
+                    type: errType,
+                    message: msg,
+                    source: source,
+                    line: line
+                )
             }
             return
         }
@@ -550,13 +654,14 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             self.viewModel?.handleWebViewHistoryFlags(tabID: currentTabID, canGoBack: canBack, canGoForward: canFwd)
             self.viewModel?.handleDidFinishNavigation(tabID: currentTabID, url: url, title: title)
         }
-        scheduleBlankPageChecks(for: webView)
+        scheduleBlankPageChecksIfEnabled(for: webView)
     }
 
-    private func scheduleBlankPageChecks(for webView: WKWebView) {
+    private func scheduleBlankPageChecksIfEnabled(for webView: WKWebView) {
         guard let url = webView.url, url.absoluteString != "about:blank" else { return }
         let token = UUID()
         blankCheckToken = token
+        let currentTabID = self.tabID
 
         for delay in [3.5, 9.0] {
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak webView] in
@@ -565,25 +670,32 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
                       let wv = webView,
                       !wv.isLoading else { return }
 
-                let probeJS = """
-                (function() {
-                    var type = (document.contentType || '').toLowerCase();
-                    if (type && type.indexOf('html') === -1) return { html: false, empty: false };
-                    var body = document.body;
-                    if (!body) return { html: true, empty: true };
-                    var text = (body.innerText || '').trim();
-                    var media = body.querySelector('video, canvas, iframe, img, svg, embed, object');
-                    return { html: true, empty: (text.length === 0 && !media && body.children.length === 0) };
-                })();
-                """
-                wv.evaluateJavaScript(probeJS) { [weak self] result, _ in
-                    guard let self = self, self.blankCheckToken == token else { return }
-                    guard let dict = result as? [String: Any],
-                          (dict["html"] as? Bool) == true else { return }
-                    let isEmpty = (dict["empty"] as? Bool) ?? false
-                    let currentTabID = self.tabID
-                    Task { @MainActor in
-                        self.viewModel?.handleBlankPageWatchdog(tabID: currentTabID, isSuspectedBlank: isEmpty)
+                Task { @MainActor [weak self, weak wv] in
+                    guard let self = self,
+                          let wv = wv,
+                          self.viewModel?.settings.enableBlankPageDetection == true else {
+                        return
+                    }
+
+                    let probeJS = """
+                    (function() {
+                        var type = (document.contentType || '').toLowerCase();
+                        if (type && type.indexOf('html') === -1) return { html: false, empty: false };
+                        var body = document.body;
+                        if (!body) return { html: true, empty: true };
+                        var text = (body.innerText || '').trim();
+                        var media = body.querySelector('video, canvas, iframe, img, svg, embed, object');
+                        return { html: true, empty: (text.length === 0 && !media && body.children.length === 0) };
+                    })();
+                    """
+                    wv.evaluateJavaScript(probeJS) { [weak self] result, _ in
+                        guard let self = self, self.blankCheckToken == token else { return }
+                        guard let dict = result as? [String: Any],
+                              (dict["html"] as? Bool) == true else { return }
+                        let isEmpty = (dict["empty"] as? Bool) ?? false
+                        Task { @MainActor in
+                            self.viewModel?.handleBlankPageWatchdog(tabID: currentTabID, isSuspectedBlank: isEmpty)
+                        }
                     }
                 }
             }
@@ -615,25 +727,40 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        pendingPanels.cancelAllPending()
         let now = Date()
         crashRecoveryTimestamps = crashRecoveryTimestamps.filter { now.timeIntervalSince($0) < 25.0 }
+        let currentTabID = self.tabID
+        let currentURL = webView.url?.absoluteString
+
         if !crashRecoveryTimestamps.isEmpty {
-            let currentTabID = self.tabID
-            let failing = webView.url?.absoluteString
             Task { @MainActor in
+                self.viewModel?.recordWebProcessTermination(
+                    tabID: currentTabID,
+                    rawURL: currentURL,
+                    isPopup: false,
+                    recoveryAction: "mostrar_error"
+                )
                 self.viewModel?.handleDidFailNavigation(
                     tabID: currentTabID,
                     message: "Esta página se detuvo por memoria limitada o incompatibilidad de WebKit. Puedes reintentar, volver atrás o abrirla en Safari.",
-                    failedURLString: failing
+                    failedURLString: currentURL
                 )
             }
             return
         }
         crashRecoveryTimestamps.append(now)
+        Task { @MainActor in
+            self.viewModel?.recordWebProcessTermination(
+                tabID: currentTabID,
+                rawURL: currentURL,
+                isPopup: false,
+                recoveryAction: currentURL != nil ? "recargar_webview" : "recargar_respaldo"
+            )
+        }
         if webView.url != nil {
             webView.reload()
         } else {
-            let currentTabID = self.tabID
             Task { @MainActor in
                 self.viewModel?.reloadCurrentTabFallback(tabID: currentTabID)
             }
@@ -670,6 +797,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         if adBlockFilter.shouldBlockPopupURL(targetURL, sourceHost: sourceHost) {
             Task { @MainActor in
                 self.viewModel?.recordBlockedItems(tabID: currentTabID, count: 1)
+                self.viewModel?.logPopupDecision(allowed: false, targetURL: targetURL, tabID: currentTabID, reason: "adblock")
             }
             return nil
         }
@@ -681,6 +809,15 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
            !BrowserIdentity.isLoginHost(host) {
             Task { @MainActor in
                 self.viewModel?.openLinkInNewTab(url: url, inheritIncognitoFrom: currentTabID)
+            }
+            return nil
+        }
+
+        // Strict Phase 3.1: Unrequested script popups only allowed for about:blank/nil, login hosts, or same registrable domain
+        if !BrowserIdentity.shouldAllowScriptPopup(targetURL: targetURL, sourceHost: sourceHost) {
+            Task { @MainActor in
+                self.viewModel?.recordBlockedItems(tabID: currentTabID, count: 1)
+                self.viewModel?.logPopupDecision(allowed: false, targetURL: targetURL, tabID: currentTabID, reason: "dominio_no_autorizado")
             }
             return nil
         }
@@ -739,6 +876,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         UIWindowScenePresenter.presentMediaPermissionAlert(
             host: origin.host,
             mediaName: mediaName,
+            registry: pendingPanels,
             decisionHandler: decisionHandler
         )
     }
@@ -752,6 +890,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         UIWindowScenePresenter.presentJavaScriptAlert(
             title: frame.request.url?.host ?? "NOVA Browser",
             message: message,
+            registry: pendingPanels,
             completion: completionHandler
         )
     }
@@ -765,6 +904,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         UIWindowScenePresenter.presentJavaScriptConfirm(
             title: frame.request.url?.host ?? "Confirmar",
             message: message,
+            registry: pendingPanels,
             completion: completionHandler
         )
     }
@@ -780,6 +920,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             title: frame.request.url?.host ?? "Entrada",
             prompt: prompt,
             defaultText: defaultText,
+            registry: pendingPanels,
             completion: completionHandler
         )
     }
@@ -795,6 +936,7 @@ final class PopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
     private var loadingObs: NSKeyValueObservation?
     private var hasCommittedContent: Bool = false
     private var crashTimestamps: [Date] = []
+    let pendingPanels = PendingJSPanelRegistry()
 
     init(
         webView: WKWebView,
@@ -837,6 +979,7 @@ final class PopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func invalidateObservers() {
+        pendingPanels.cancelAllPending()
         titleObs?.invalidate()
         urlObs?.invalidate()
         loadingObs?.invalidate()
@@ -1034,13 +1177,30 @@ final class PopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        pendingPanels.cancelAllPending()
         let now = Date()
         crashTimestamps = crashTimestamps.filter { now.timeIntervalSince($0) < 15.0 }
+        let currentURL = webView.url?.absoluteString
+        let tabID = self.parentTabID
         if crashTimestamps.isEmpty && webView.url != nil {
             crashTimestamps.append(now)
+            Task { @MainActor in
+                self.viewModel?.recordWebProcessTermination(
+                    tabID: tabID,
+                    rawURL: currentURL,
+                    isPopup: true,
+                    recoveryAction: "recargar_popup"
+                )
+            }
             webView.reload()
         } else {
             Task { @MainActor in
+                self.viewModel?.recordWebProcessTermination(
+                    tabID: tabID,
+                    rawURL: currentURL,
+                    isPopup: true,
+                    recoveryAction: "cerrar_popup"
+                )
                 self.viewModel?.closePopupSession()
                 self.viewModel?.showToast("La ventana emergente superó la memoria disponible del iPad")
             }
@@ -1056,6 +1216,7 @@ final class PopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
         UIWindowScenePresenter.presentJavaScriptAlert(
             title: frame.request.url?.host ?? "NOVA Browser",
             message: message,
+            registry: pendingPanels,
             completion: completionHandler
         )
     }
@@ -1069,6 +1230,7 @@ final class PopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
         UIWindowScenePresenter.presentJavaScriptConfirm(
             title: frame.request.url?.host ?? "Confirmar",
             message: message,
+            registry: pendingPanels,
             completion: completionHandler
         )
     }
@@ -1084,6 +1246,7 @@ final class PopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
             title: frame.request.url?.host ?? "Entrada",
             prompt: prompt,
             defaultText: defaultText,
+            registry: pendingPanels,
             completion: completionHandler
         )
     }

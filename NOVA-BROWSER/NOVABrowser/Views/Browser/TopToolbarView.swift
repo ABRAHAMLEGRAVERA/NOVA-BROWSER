@@ -7,8 +7,8 @@ struct TopToolbarView: View {
     let viewportWidth: CGFloat
     @FocusState.Binding var isAddressFocused: Bool
 
-    private var isNarrowSplit: Bool { viewportWidth < 500 }
-    private var isMediumSplit: Bool { viewportWidth < 740 }
+    private var isNarrowSplit: Bool { viewportWidth < 540 }
+    private var isMediumSplit: Bool { viewportWidth < 760 }
     private var buttonHitWidth: CGFloat { isNarrowSplit ? 34 : NovaMetrics.minTouchTarget }
 
     var body: some View {
@@ -201,7 +201,7 @@ struct TopToolbarView: View {
                         viewModel.triggerPictureInPicture()
                     }
 
-                    if !isNarrowSplit {
+                    if !isMediumSplit {
                         ToolbarIconButton(
                             systemName: "arrow.up.left.and.arrow.down.right",
                             accessibilityLabel: "Vídeo en pantalla completa",
@@ -258,7 +258,7 @@ struct TopToolbarView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Mostrar todas las pestañas (\(viewModel.tabs.count))")
 
-                // One-tap New Normal Tab button immediately beside [ N ]
+                // One-tap New Normal Tab button immediately beside [ N ]; long-press opens contextMenu for Private Tab
                 ToolbarIconButton(
                     systemName: "plus",
                     accessibilityLabel: "Nueva pestaña",
@@ -267,6 +267,19 @@ struct TopToolbarView: View {
                     palette: palette
                 ) {
                     viewModel.createNewTab(isIncognito: false)
+                }
+                .contextMenu {
+                    Button {
+                        viewModel.createNewTab(isIncognito: false)
+                    } label: {
+                        Label("Nueva pestaña", systemImage: "plus.square")
+                    }
+
+                    Button {
+                        viewModel.createNewTab(isIncognito: true)
+                    } label: {
+                        Label("Nueva pestaña privada", systemImage: "eye.slash")
+                    }
                 }
 
                 // Safari-style overflow Menu
@@ -399,6 +412,12 @@ struct TopToolbarView: View {
                     }
 
                     Divider()
+
+                    Button {
+                        viewModel.generateAndExportLogFile()
+                    } label: {
+                        Label("Exportar log.txt", systemImage: "doc.text")
+                    }
 
                     Button {
                         viewModel.showSettings = true

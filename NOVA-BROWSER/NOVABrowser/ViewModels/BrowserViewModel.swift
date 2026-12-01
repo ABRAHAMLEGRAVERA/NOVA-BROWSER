@@ -58,15 +58,19 @@ final class BrowserViewModel: ObservableObject {
     @Published var activePopupSession: WebPopupSession? = nil
     @Published var pendingSystemBrowserSignInURL: URL? = nil
     @Published var pendingTranslationLanguage: TranslationLanguage? = nil
+    @Published var showUncleanExitAlert: Bool = false
     @Published var toastMessage: String? = nil
+    @Published var toastActionTitle: String? = nil
 
     let adBlocker: AdBlockerEngine
     let webViewPool: WebViewPool
     let downloadManager: DownloadManager
     let passwordStore: PasswordStore
+    let diagnosticsLogger: NovaDiagnosticsLogger
     private let store: PersistenceStore
     private var cancellables = Set<AnyCancellable>()
     private var toastDismissWorkItem: DispatchWorkItem?
+    private var toastActionHandler: (() -> Void)?
     private var settingsSaveWorkItem: DispatchWorkItem?
     private var powerActivityToken: NSObjectProtocol?
     private var pendingReloadTabID: UUID?
@@ -78,9 +82,11 @@ final class BrowserViewModel: ObservableObject {
 
     init(
         store: PersistenceStore = PersistenceStore(),
-        prepareAdBlocker: Bool = true
+        prepareAdBlocker: Bool = true,
+        diagnosticsLogger: NovaDiagnosticsLogger = .shared
     ) {
         self.store = store
+        self.diagnosticsLogger = diagnosticsLogger
         self.adBlocker = AdBlockerEngine()
         self.webViewPool = WebViewPool()
         self.downloadManager = DownloadManager()
@@ -93,6 +99,7 @@ final class BrowserViewModel: ObservableObject {
         self.bookmarks = store.loadBookmarks()
         self.history = store.loadHistory()
         self.shortcuts = store.loadShortcuts()
+        self.showUncleanExitAlert = diagnosticsLogger.didDetectUncleanPreviousExit
 
         if loadedSettings.restoreTabsOnLaunch,
            let snapshot = store.loadTabsSnapshot(),
@@ -250,6 +257,10 @@ final class BrowserViewModel: ObservableObject {
             webViewPool.captureThumbnail(for: activeTabID, isIncognito: activeTab.isIncognito)
         }
         webViewPool.persistInteractionStatesOfLiveTabs(tabs)
+        diagnosticsLogger.markCleanExit(
+            reason: "willResignActive",
+            liveWebViewCount: webViewPool.liveWebViewsCount
+        )
     }
 
     func handleAppDidEnterBackground() {
@@ -264,9 +275,20 @@ final class BrowserViewModel: ObservableObject {
         let mruID = sortedOthers.first?.id
         webViewPool.trimMemoryForBackground(keepingActiveTabID: activeTabID, mruTabID: mruID)
         refreshSystemPowerActivity()
+        diagnosticsLogger.markCleanExit(
+            reason: "didEnterBackground",
+            liveWebViewCount: webViewPool.liveWebViewsCount
+        )
     }
 
     func handleAppDidBecomeActive() {
+        diagnosticsLogger.markRunning()
+        diagnosticsLogger.recordBreadcrumb(
+            action: "primer_plano",
+            rawURL: activeTab.urlString,
+            isIncognito: activeTab.isIncognito,
+            liveWebViewCount: webViewPool.liveWebViewsCount
+        )
         downloadManager.endBackgroundTaskIfNeeded()
         refreshSystemPowerActivity()
         if activeTab.hasVideoOnPage {
@@ -293,14 +315,22 @@ final class BrowserViewModel: ObservableObject {
         session.delegateProxy = delegate
         delegate.attachSession(session)
         activePopupSession = session
+        let isIncognito = tabs.first(where: { $0.id == parentTabID })?.isIncognito ?? false
+        diagnosticsLogger.recordBreadcrumb(
+            action: "abrir_popup",
+            rawURL: initialURL?.absoluteString,
+            isIncognito: isIncognito,
+            liveWebViewCount: webViewPool.liveWebViewsCount
+        )
     }
 
     func closePopupSession() {
         if let session = activePopupSession {
+            // Complete and dismiss any pending JS/media panels BEFORE nilling delegates or stopping WebView.
+            session.delegateProxy?.invalidateObservers()
             session.webView.stopLoading()
             session.webView.navigationDelegate = nil
             session.webView.uiDelegate = nil
-            session.delegateProxy?.invalidateObservers()
             session.delegateProxy = nil
             activePopupSession = nil
         }
@@ -334,10 +364,20 @@ final class BrowserViewModel: ObservableObject {
         pendingSystemBrowserSignInURL = url
     }
 
-    func openPendingSignInInSafari() {
-        guard let url = pendingSystemBrowserSignInURL else { return }
+    func openPendingSignInInSafari(explicitURL: URL? = nil) {
+        let target = explicitURL ?? pendingSystemBrowserSignInURL
         pendingSystemBrowserSignInURL = nil
+        guard let url = target else { return }
         UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    }
+
+    func openActiveTabInSafari() {
+        guard let url = activeTab.currentURL else { return }
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+    }
+
+    func dismissUnsupportedWebNotice() {
+        updateActiveTab { $0.unsupportedWebNotice = nil }
     }
 
     // MARK: - WebView Runtime
@@ -347,13 +387,15 @@ final class BrowserViewModel: ObservableObject {
         return webViewPool.getOrCreateRuntime(
             for: tab,
             adBlockerRuleList: adBlocker.compiledRuleList,
-            adBlockerEnabled: settings.adBlockerEnabled,
-            isWhitelisted: isWhitelisted,
-            forceDarkWebPages: settings.forceDarkWebPages,
-            videoPerformanceMode: settings.videoPerformanceMode
+            settings: settings,
+            isWhitelisted: isWhitelisted
         ) { tabID in
             WebViewCoordinator(tabID: tabID, viewModel: self, adBlockFilter: self.adBlocker.quickFilter)
         }
+    }
+
+    func refreshInjectedScriptsOnLiveTabs() {
+        webViewPool.updateScriptFeatureFlags(settings)
     }
 
     // MARK: - Navigation
@@ -375,6 +417,7 @@ final class BrowserViewModel: ObservableObject {
         tabs[idx].errorMessage = nil
         tabs[idx].failedURLString = nil
         tabs[idx].httpFallbackCandidateURLString = nil
+        tabs[idx].unsupportedWebNotice = nil
         tabs[idx].blankPageSuspected = false
         tabs[idx].isLoading = true
         tabs[idx].estimatedProgress = 0.08
@@ -383,6 +426,13 @@ final class BrowserViewModel: ObservableObject {
         tabs[idx].isTranslating = false
         tabs[idx].pendingCredentialSave = nil
         tabs[idx].lastAccessedAt = Date()
+        diagnosticsLogger.clearJSErrors(for: tabID)
+        diagnosticsLogger.recordBreadcrumb(
+            action: "navegar",
+            rawURL: url.absoluteString,
+            isIncognito: tabs[idx].isIncognito,
+            liveWebViewCount: webViewPool.liveWebViewsCount
+        )
         if tabs[idx].title == "Inicio" || tabs[idx].title == "Incógnito" {
             tabs[idx].title = URLResolver.displayTitle(for: url, pageTitle: nil)
         }
@@ -415,6 +465,12 @@ final class BrowserViewModel: ObservableObject {
         }
 
         cancelTranslation(for: currentTab.id)
+        diagnosticsLogger.recordBreadcrumb(
+            action: "atras",
+            rawURL: currentTab.urlString,
+            isIncognito: currentTab.isIncognito,
+            liveWebViewCount: webViewPool.liveWebViewsCount
+        )
         if webView.backForwardList.backItem?.url.absoluteString == "about:blank",
            let realItem = webView.backForwardList.backList.reversed().first(where: { $0.url.absoluteString != "about:blank" }) {
             webView.go(to: realItem)
@@ -442,6 +498,12 @@ final class BrowserViewModel: ObservableObject {
         }
 
         cancelTranslation(for: currentTab.id)
+        diagnosticsLogger.recordBreadcrumb(
+            action: "adelante",
+            rawURL: currentTab.urlString,
+            isIncognito: currentTab.isIncognito,
+            liveWebViewCount: webViewPool.liveWebViewsCount
+        )
         if webView.backForwardList.forwardItem?.url.absoluteString == "about:blank",
            let realItem = webView.backForwardList.forwardList.first(where: { $0.url.absoluteString != "about:blank" }) {
             webView.go(to: realItem)
@@ -606,9 +668,22 @@ final class BrowserViewModel: ObservableObject {
 
     func copyPageDiagnostics() {
         let tab = activeTab
+        let availMem = NovaDiagnosticsLogger.availableMemoryBytes()
+        let tabJSErrors = diagnosticsLogger.jsErrors(for: tab.id).map { err in
+            [
+                "type": err.type,
+                "message": err.message,
+                "source": err.source,
+                "line": err.line
+            ] as [String: Any]
+        }
+
         var headerLines: [String: Any] = [
             "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0",
             "osVersion": BrowserIdentity.osVersion,
+            "availableMemoryBytes": availMem,
+            "availableMemoryMB": availMem / (1024 * 1024),
+            "liveWebViews": webViewPool.liveWebViewsCount,
             "effectiveUserAgent": BrowserIdentity.effectiveUserAgent,
             "isDesktopMode": tab.isDesktopMode,
             "isIncognito": tab.isIncognito,
@@ -617,7 +692,8 @@ final class BrowserViewModel: ObservableObject {
             "blockedOnTab": tab.blockedCount,
             "canGoBack": tab.canGoBack,
             "canGoForward": tab.canGoForward,
-            "tabOriginPath": redactedURLForDiagnostics(tab.urlString)
+            "tabOriginPath": tab.isIncognito ? "(privada)" : redactedURLForDiagnostics(tab.urlString),
+            "jsErrors": tabJSErrors
         ]
 
         guard let runtime = webViewPool.runtime(for: tab.id) else {
@@ -635,6 +711,7 @@ final class BrowserViewModel: ObservableObject {
         headerLines["contentOffset"] = NSCoder.string(for: sv.contentOffset)
         headerLines["adjustedContentInset"] = NSCoder.string(for: sv.adjustedContentInset)
         headerLines["safeAreaInsets"] = NSCoder.string(for: wv.safeAreaInsets)
+        headerLines["pendingJSPanels"] = runtime.coordinator.pendingPanels.count
 
         wv.evaluateJavaScript("window.__novaCollectDiagnostics ? window.__novaCollectDiagnostics() : '{}';") { [weak self] result, _ in
             Task { @MainActor in
@@ -651,6 +728,117 @@ final class BrowserViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    // MARK: - Diagnostics & log.txt Export
+
+    func acknowledgeUncleanExitAlert() {
+        showUncleanExitAlert = false
+        diagnosticsLogger.acknowledgeUncleanExitAlert()
+    }
+
+    func copyBreadcrumbsLog() {
+        UIPasteboard.general.string = diagnosticsLogger.breadcrumbsLogText()
+        showToast("Rastro de actividad copiado")
+    }
+
+    func copyCrashDiagnostics() {
+        UIPasteboard.general.string = diagnosticsLogger.crashDiagnosticsText()
+        showToast("Registro de fallos copiado")
+    }
+
+    func copyFullLogToClipboard() {
+        let fullText = diagnosticsLogger.generateFullLogText(
+            liveWebViewCount: webViewPool.liveWebViewsCount,
+            normalTabsCount: normalTabsCount,
+            incognitoTabsCount: incognitoTabsCount,
+            settings: settings
+        )
+        UIPasteboard.general.string = fullText
+        showToast("Registro completo copiado")
+    }
+
+    func createExportLogFileURL() -> URL? {
+        let url = diagnosticsLogger.writeExportLogFile(
+            liveWebViewCount: webViewPool.liveWebViewsCount,
+            normalTabsCount: normalTabsCount,
+            incognitoTabsCount: incognitoTabsCount,
+            settings: settings
+        )
+        if url != nil {
+            diagnosticsLogger.recordBreadcrumb(
+                action: "exportar_log",
+                rawURL: nil,
+                isIncognito: false,
+                liveWebViewCount: webViewPool.liveWebViewsCount,
+                details: "log.txt generado"
+            )
+        }
+        return url
+    }
+
+    func generateAndExportLogFile() {
+        guard let url = createExportLogFileURL() else {
+            showToast("No se pudo generar log.txt")
+            return
+        }
+        shareFileURL = url
+        showShareSheet = true
+        showToast("log.txt generado")
+    }
+
+    func recordJavaScriptError(tabID: UUID, type: String, message: String, source: String?, line: Int) {
+        let tab = tabs.first(where: { $0.id == tabID })
+        let host = tab?.currentHost
+        let isIncognito = tab?.isIncognito ?? false
+        diagnosticsLogger.recordJSError(
+            tabID: tabID,
+            host: host,
+            isIncognito: isIncognito,
+            type: type,
+            message: message,
+            source: source,
+            line: line,
+            liveWebViewCount: webViewPool.liveWebViewsCount
+        )
+
+        if let idx = tabs.firstIndex(where: { $0.id == tabID }),
+           BrowserIdentity.looksLikeUnsupportedModernJS(message) {
+            let lowerHost = (host ?? "").lowercased()
+            let lowerSource = (source ?? "").lowercased()
+            if lowerHost.contains("chatgpt.com") || lowerHost.contains("openai.com") || lowerSource.contains("oaistatic.com") {
+                tabs[idx].unsupportedWebNotice = "Este sitio necesita funciones que iPadOS 15 no ofrece (\(type))."
+                diagnosticsLogger.recordBreadcrumb(
+                    action: "incompatibilidad_webkit15",
+                    rawURL: tabs[idx].urlString,
+                    isIncognito: isIncognito,
+                    liveWebViewCount: webViewPool.liveWebViewsCount,
+                    details: "\(type): \(message)"
+                )
+            }
+        }
+    }
+
+    func recordWebProcessTermination(tabID: UUID, rawURL: String?, isPopup: Bool, recoveryAction: String) {
+        let isIncognito = tabs.first(where: { $0.id == tabID })?.isIncognito ?? false
+        diagnosticsLogger.recordWebProcessTermination(
+            rawURL: rawURL,
+            isIncognito: isIncognito,
+            isPopup: isPopup,
+            liveWebViewCount: webViewPool.liveWebViewsCount,
+            recoveryAction: recoveryAction
+        )
+    }
+
+    func logPopupDecision(allowed: Bool, targetURL: URL?, tabID: UUID, reason: String) {
+        let isIncognito = tabs.first(where: { $0.id == tabID })?.isIncognito ?? false
+        diagnosticsLogger.recordBreadcrumb(
+            action: allowed ? "abrir_popup" : "popup_bloqueado",
+            rawURL: targetURL?.absoluteString,
+            isIncognito: isIncognito,
+            liveWebViewCount: webViewPool.liveWebViewsCount,
+            details: reason
+        )
     }
 
     // MARK: - Video Fullscreen, Picture-in-Picture & Downloads
@@ -704,6 +892,13 @@ final class BrowserViewModel: ObservableObject {
     }
 
     func handleStartedWKDownload(_ download: WKDownload, url: URL?, webView: WKWebView? = nil, tabID: UUID? = nil) {
+        let isIncognito = tabID.flatMap { id in tabs.first(where: { $0.id == id })?.isIncognito } ?? false
+        diagnosticsLogger.recordBreadcrumb(
+            action: "descargar",
+            rawURL: url?.absoluteString,
+            isIncognito: isIncognito,
+            liveWebViewCount: webViewPool.liveWebViewsCount
+        )
         downloadManager.attachWKDownload(download, initialURL: url, webView: webView)
         showToast("Descargando archivo...")
         if let tabID = tabID {
@@ -813,8 +1008,8 @@ final class BrowserViewModel: ObservableObject {
         translateActivePage(to: target)
     }
 
-    func confirmTranslationPrivacyAndTranslate() {
-        let target = pendingTranslationLanguage ?? settings.defaultTranslationLanguage
+    func confirmTranslationPrivacyAndTranslate(language explicitLanguage: TranslationLanguage? = nil) {
+        let target = explicitLanguage ?? pendingTranslationLanguage ?? settings.defaultTranslationLanguage
         pendingTranslationLanguage = nil
         settings.hasSeenTranslationPrivacyNotice = true
         store.saveSettings(settings)
@@ -830,6 +1025,14 @@ final class BrowserViewModel: ObservableObject {
             showToast("Abre una página web para traducir")
             return
         }
+
+        diagnosticsLogger.recordBreadcrumb(
+            action: "traducir",
+            rawURL: tabs[idx].urlString,
+            isIncognito: tabs[idx].isIncognito,
+            liveWebViewCount: webViewPool.liveWebViewsCount,
+            details: "destino=\(target.rawValue)"
+        )
 
         if let host = tabs[idx].currentHost {
             let normalizedHost = URLResolver.normalizeDomainString(host)
@@ -1095,7 +1298,7 @@ final class BrowserViewModel: ObservableObject {
 
             let safeJSON = escapeJSONForJS(rawJSON)
             let isLastChunk = (upper == sortedPairs.count)
-            let dynamicSuffix = (enableDynamicAfterward && isLastChunk)
+            let dynamicSuffix = (enableDynamicAfterward && isLastChunk && settings.enableDynamicTranslator)
                 ? " if (window.__novaEnableDynamicTranslation) window.__novaEnableDynamicTranslation(true);"
                 : ""
             let script = "window.__novaApplyTranslations ? window.__novaApplyTranslations(\(safeJSON)) : 0;\(dynamicSuffix)"
@@ -1181,6 +1384,12 @@ final class BrowserViewModel: ObservableObject {
         tabs[idx].lastAccessedAt = Date()
         activeTabID = tabID
         webViewPool.markActiveTab(tabID)
+        diagnosticsLogger.recordBreadcrumb(
+            action: "cambiar_pestana",
+            rawURL: tabs[idx].urlString,
+            isIncognito: tabs[idx].isIncognito,
+            liveWebViewCount: webViewPool.liveWebViewsCount
+        )
         isEditingAddressBar = false
         syncAddressBarToActiveTab()
         if tabs[idx].hasVideoOnPage {
@@ -1196,6 +1405,7 @@ final class BrowserViewModel: ObservableObject {
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }) else { return }
         let closingTab = tabs[idx]
         let wasActive = (tabID == activeTabID)
+        var canUndoClosedTab = false
 
         if !closingTab.isIncognito && !closingTab.isStartPage {
             var archived = closingTab
@@ -1206,13 +1416,22 @@ final class BrowserViewModel: ObservableObject {
             if recentlyClosedTabs.count > 10 {
                 recentlyClosedTabs.removeLast(recentlyClosedTabs.count - 10)
             }
+            canUndoClosedTab = true
         }
 
         tabs.remove(at: idx)
         cancelTranslation(for: tabID)
+        diagnosticsLogger.clearJSErrors(for: tabID)
 
         let remainingIncognito = tabs.filter { $0.isIncognito }.count
         webViewPool.removeRuntime(for: tabID, remainingIncognitoCount: remainingIncognito)
+
+        diagnosticsLogger.recordBreadcrumb(
+            action: "cerrar_pestana",
+            rawURL: closingTab.urlString,
+            isIncognito: closingTab.isIncognito,
+            liveWebViewCount: webViewPool.liveWebViewsCount
+        )
 
         if tabs.isEmpty {
             let replacement = BrowserTab(title: "Inicio", isDesktopMode: settings.defaultDesktopMode)
@@ -1221,9 +1440,10 @@ final class BrowserViewModel: ObservableObject {
         } else if wasActive {
             if let openerID = closingTab.openerTabID, tabs.contains(where: { $0.id == openerID }) {
                 activeTabID = openerID
+            } else if let mru = tabs.max(by: { $0.lastAccessedAt < $1.lastAccessedAt }) {
+                activeTabID = mru.id
             } else {
-                let nextIndex = min(idx, tabs.count - 1)
-                activeTabID = tabs[nextIndex].id
+                activeTabID = tabs[0].id
             }
         }
 
@@ -1237,6 +1457,12 @@ final class BrowserViewModel: ObservableObject {
         }
         refreshSystemPowerActivity()
         persistTabsSnapshot()
+
+        if canUndoClosedTab {
+            showToast("Pestaña cerrada", actionTitle: "Deshacer") { [weak self] in
+                self?.reopenLastClosedTab()
+            }
+        }
     }
 
     func closeTabs(_ targetIDs: Set<UUID>) {
@@ -1674,6 +1900,7 @@ final class BrowserViewModel: ObservableObject {
     func setAdBlockerEnabled(_ enabled: Bool) {
         settings.adBlockerEnabled = enabled
         store.saveSettings(settings)
+        webViewPool.updateScriptFeatureFlags(settings)
         if enabled && !activeTab.isStartPage {
             pendingReloadTabID = activeTabID
         }
@@ -1737,9 +1964,17 @@ final class BrowserViewModel: ObservableObject {
     }
 
     func updateSettings(_ mutate: (inout BrowserSettings) -> Void) {
+        let before = settings
         mutate(&settings)
         store.saveSettings(settings)
         adBlocker.quickFilter.update(upgradeHTTPToHTTPS: settings.upgradeHTTPToHTTPS)
+        if before.enableYouTubeScripts != settings.enableYouTubeScripts
+            || before.enableDynamicTranslator != settings.enableDynamicTranslator
+            || before.enableBlobDownloadCapture != settings.enableBlobDownloadCapture
+            || before.enablePasswordAutofill != settings.enablePasswordAutofill
+            || before.videoPerformanceMode != settings.videoPerformanceMode {
+            webViewPool.updateScriptFeatureFlags(settings)
+        }
     }
 
     // MARK: - Persistence & Toast
@@ -1752,17 +1987,37 @@ final class BrowserViewModel: ObservableObject {
         store.saveTabsSnapshot(PersistedTabsSnapshot(tabs: persistable, activeTabID: safeActiveID))
     }
 
-    func showToast(_ message: String) {
+    func showToast(
+        _ message: String,
+        actionTitle: String? = nil,
+        action: (() -> Void)? = nil
+    ) {
         toastDismissWorkItem?.cancel()
+        toastActionHandler = action
         withAnimation(.easeInOut(duration: 0.18)) {
             toastMessage = message
+            toastActionTitle = actionTitle
         }
+        let duration = (actionTitle != nil && action != nil) ? 4.0 : 2.2
         let workItem = DispatchWorkItem { [weak self] in
             withAnimation(.easeInOut(duration: 0.2)) {
                 self?.toastMessage = nil
+                self?.toastActionTitle = nil
+                self?.toastActionHandler = nil
             }
         }
         toastDismissWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.2, execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: workItem)
+    }
+
+    func triggerToastAction() {
+        toastDismissWorkItem?.cancel()
+        let action = toastActionHandler
+        withAnimation(.easeInOut(duration: 0.15)) {
+            toastMessage = nil
+            toastActionTitle = nil
+            toastActionHandler = nil
+        }
+        action?()
     }
 }

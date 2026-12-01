@@ -86,6 +86,11 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertEqual(decoded.defaultTranslationLanguage, .spanish)
         XCTAssertFalse(decoded.hasSeenTranslationPrivacyNotice)
         XCTAssertTrue(decoded.siteTranslationLanguages.isEmpty)
+        XCTAssertTrue(decoded.enableYouTubeScripts)
+        XCTAssertTrue(decoded.enableDynamicTranslator)
+        XCTAssertTrue(decoded.enableBlobDownloadCapture)
+        XCTAssertTrue(decoded.enablePasswordAutofill)
+        XCTAssertTrue(decoded.enableBlankPageDetection)
     }
 
     func testFilterListParserProtectsYouTubeAndEssentialServices() throws {
@@ -227,7 +232,8 @@ final class NOVABrowserTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let store = PersistenceStore(directory: tempDir)
-        let vm = BrowserViewModel(store: store, prepareAdBlocker: false)
+        let diagLogger = NovaDiagnosticsLogger(directory: tempDir, registerMetricKit: false)
+        let vm = BrowserViewModel(store: store, prepareAdBlocker: false, diagnosticsLogger: diagLogger)
 
         let rootID = vm.activeTabID
         vm.navigate(to: URL(string: "https://example.com")!, in: rootID)
@@ -436,5 +442,150 @@ final class NOVABrowserTests: XCTestCase {
         cancelledTask.cancel()
         let cancelledOutcome = await cancelledTask.value
         XCTAssertEqual(cancelledOutcome, .cancelled)
+    }
+
+    func testDiagnosticsLoggerBreadcrumbsUncleanExitRedactionAndLogFile() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nova_diag_test_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        XCTAssertEqual(
+            NovaDiagnosticsLogger.redactURL("https://example.com/watch?token=secret#frag", isIncognito: false),
+            "https://example.com/watch"
+        )
+        XCTAssertEqual(
+            NovaDiagnosticsLogger.redactURL("https://secret-private-site.example/doc", isIncognito: true),
+            "(privada)"
+        )
+
+        // Session 1 starts without clean exit -> marks running (cleanExit = false)
+        let session1 = NovaDiagnosticsLogger(directory: tempDir, registerMetricKit: false)
+        session1.start()
+        XCTAssertFalse(session1.didDetectUncleanPreviousExit)
+
+        for i in 0..<215 {
+            session1.recordBreadcrumb(
+                action: "evento_\(i)",
+                rawURL: "https://example.com/page/\(i)?secret=123",
+                isIncognito: false,
+                liveWebViewCount: 1,
+                synchronousDiskWrite: (i == 214)
+            )
+        }
+        XCTAssertEqual(session1.recentBreadcrumbs(limit: 300).count, NovaDiagnosticsLogger.maxBreadcrumbs)
+
+        // Session 2 detects unclean previous exit
+        let session2 = NovaDiagnosticsLogger(directory: tempDir, registerMetricKit: false)
+        session2.start()
+        XCTAssertTrue(session2.didDetectUncleanPreviousExit)
+
+        let fakeTabID = UUID()
+        session2.recordJSError(
+            tabID: fakeTabID,
+            host: "chatgpt.com",
+            isIncognito: false,
+            type: "SyntaxError",
+            message: "Invalid regular expression: lookbehind",
+            source: "https://cdn.oaistatic.com/app.js?v=999",
+            line: 42,
+            liveWebViewCount: 1
+        )
+        session2.recordJSError(
+            tabID: fakeTabID,
+            host: "private.example",
+            isIncognito: true,
+            type: "Error",
+            message: "Private tab failure",
+            source: "https://private.example/secret?q=1",
+            line: 7,
+            liveWebViewCount: 1
+        )
+        session2.recordWebProcessTermination(
+            rawURL: "https://example.com/heavy?session=xyz",
+            isIncognito: false,
+            isPopup: false,
+            liveWebViewCount: 2,
+            recoveryAction: "auto_reload"
+        )
+
+        let exportURL = session2.writeExportLogFile(
+            liveWebViewCount: 2,
+            normalTabsCount: 3,
+            incognitoTabsCount: 1,
+            settings: BrowserSettings()
+        )
+        XCTAssertNotNil(exportURL)
+        if let exportURL = exportURL {
+            let content = try String(contentsOf: exportURL, encoding: .utf8)
+            XCTAssertTrue(content.contains("NOVA BROWSER"))
+            XCTAssertTrue(content.contains("SyntaxError"))
+            XCTAssertTrue(content.contains("auto_reload"))
+            XCTAssertFalse(content.contains("secret=123"))
+            XCTAssertFalse(content.contains("session=xyz"))
+            XCTAssertFalse(content.contains("private.example"))
+        }
+
+        session2.markCleanExit(reason: "unit_test", liveWebViewCount: 0)
+        let session3 = NovaDiagnosticsLogger(directory: tempDir, registerMetricKit: false)
+        session3.start()
+        XCTAssertFalse(session3.didDetectUncleanPreviousExit)
+    }
+
+    func testPopupScopingAndUnsupportedModernJSDetection() {
+        XCTAssertTrue(BrowserIdentity.shouldAllowScriptPopup(targetURL: nil, sourceHost: "youtube.com"))
+        XCTAssertTrue(BrowserIdentity.shouldAllowScriptPopup(targetURL: URL(string: "about:blank"), sourceHost: "youtube.com"))
+        XCTAssertTrue(BrowserIdentity.shouldAllowScriptPopup(targetURL: URL(string: "https://accounts.google.com/o/oauth2/auth"), sourceHost: "chatgpt.com"))
+        XCTAssertTrue(BrowserIdentity.shouldAllowScriptPopup(targetURL: URL(string: "https://m.youtube.com/watch?v=1"), sourceHost: "www.youtube.com"))
+        XCTAssertFalse(BrowserIdentity.shouldAllowScriptPopup(targetURL: URL(string: "https://ads-tracker.example/offer"), sourceHost: "youtube.com"))
+
+        XCTAssertTrue(BrowserIdentity.looksLikeUnsupportedModernJS("SyntaxError: Invalid regular expression: invalid group specifier name"))
+        XCTAssertTrue(BrowserIdentity.looksLikeUnsupportedModernJS("TypeError: Object.hasOwn is not a function"))
+        XCTAssertFalse(BrowserIdentity.looksLikeUnsupportedModernJS("The request timed out."))
+    }
+
+    @MainActor
+    func testCloseTabUsesMRUFallbackUndoToastAndTranslationPrivacyKeepsSelectedLanguage() {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("nova_mru_test_\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = PersistenceStore(directory: tempDir)
+        let logger = NovaDiagnosticsLogger(directory: tempDir, registerMetricKit: false)
+        logger.start()
+
+        let vm = BrowserViewModel(store: store, prepareAdBlocker: false, diagnosticsLogger: logger)
+        let tab1 = vm.activeTabID
+        vm.createNewTab(url: URL(string: "https://example.com/2"), isIncognito: false, select: true)
+        let tab2 = vm.activeTabID
+        vm.createNewTab(url: URL(string: "https://example.com/3"), isIncognito: false, select: true)
+        let tab3 = vm.activeTabID
+
+        // Access tab1 right before tab3 so MRU order among remaining [tab1, tab2] puts tab1 ahead of index neighbor tab2
+        vm.selectTab(tab1)
+        Thread.sleep(forTimeInterval: 0.01)
+        vm.selectTab(tab3)
+        vm.closeTab(tab3)
+        XCTAssertEqual(vm.activeTabID, tab1)
+        XCTAssertEqual(vm.toastActionTitle, "Deshacer")
+
+        // Triggering Undo restores tab3
+        vm.triggerToastAction()
+        XCTAssertEqual(vm.activeTab.urlString, "https://example.com/3")
+
+        // Closing the final remaining tab creates a clean Start Page
+        for tab in vm.tabs {
+            vm.closeTab(tab.id)
+        }
+        XCTAssertEqual(vm.tabs.count, 1)
+        XCTAssertTrue(vm.activeTab.isStartPage)
+
+        // Translation privacy confirmation keeps explicit language parameter (e.g. .french) even if default is .spanish
+        vm.pendingTranslationLanguage = .french
+        vm.confirmTranslationPrivacyAndTranslate(language: .french)
+        XCTAssertTrue(vm.settings.hasSeenTranslationPrivacyNotice)
+        XCTAssertNil(vm.pendingTranslationLanguage)
+
+        // Unclean exit alert acknowledgement resets banner state
+        vm.showUncleanExitAlert = true
+        vm.acknowledgeUncleanExitAlert()
+        XCTAssertFalse(vm.showUncleanExitAlert)
     }
 }

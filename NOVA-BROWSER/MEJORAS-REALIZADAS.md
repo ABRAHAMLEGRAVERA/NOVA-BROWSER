@@ -114,3 +114,24 @@ Este documento resume la refactorización técnica completa aplicada al proyecto
    - Protegidos los diálogos JS y permisos multimedia de WebKit (`OnceBox` + `canPresent`) para garantizar que cada completion/decision handler se invoque una única vez sin excepciones de WebKit.
    - Eliminado `fatalError` en `ensureRuntime`, sustituidos accesos sin validar a `tabs[activeTabIndex]`, acotada la caché en memoria de `interactionState` a `12` entradas, sustituidos `FileHandle.write(_:)` por escritura con manejo de errores en `DownloadManager.swift`, y redactados query/fragment en `copyPageDiagnostics()` y `__novaCollectDiagnostics()`.
 
+---
+
+## 7. Revisión v4 (Fases 0–3) + Exportación `log.txt`
+
+- **Fase 1 (Observabilidad y `log.txt`)**:
+  - Creado `NOVABrowser/Storage/NovaDiagnosticsLogger.swift` (registrado en `project.pbxproj` junto con `MetricKit.framework`): registro circular de 200 eventos (`Documents/nova-breadcrumbs.log`) con redacción automática de consultas, fragmentos y pestañas privadas, RAM disponible vía `os_proc_available_memory()`, detección de cierre inesperado mediante `nova-session-marker.json`, suscriptor `MXMetricManagerSubscriber` (`MXCrashDiagnostic`/`MXHangDiagnostic`), captura de errores JS (`window.error` / `unhandledrejection` en frame principal), registro de terminaciones de proceso WebKit, 6 interruptores individuales de aislamiento en Ajustes y exportación directa de `Documents/log.txt` desde el menú `...` (`Exportar log.txt`) y desde **Ajustes > Avanzado y Diagnóstico**.
+- **Fase 2 (Interacciones y correcciones visibles)**:
+  - Botón `X` y `Menu` en `TabSwitcherView.swift` movidos a `ZStack(alignment: .topTrailing)` fuera de la zona de arrastre/tarjeta con área >= 44 pt + toast con botón **"Deshacer"**.
+  - `PendingJSPanelRegistry` en `WebViewRepresentable.swift` garantiza que cada alerta/confirmación/prompt/permiso multimedia de WebKit complete su handler al cerrar pestaña, cerrar popup o terminar WebContent.
+  - Aviso explícito no fatal en `MainBrowserView.swift` (`"Este sitio necesita funciones que iPadOS 15 no ofrece"`) ante errores JS modernos en ChatGPT/OpenAI con acceso directo a Safari y diagnóstico.
+  - Corregido el enlace del aviso de privacidad de traducción mediante valores asociados en `BrowserAlertType` y parámetro explícito `language:`.
+  - Ajustados umbrales Split View en `TopToolbarView.swift` y añadido `.contextMenu` en `+` para abrir **"Nueva pestaña privada"**.
+  - Selección tras cerrar pestaña mediante `openerTabID` o pestaña más reciente (`lastAccessedAt`).
+- **Fase 3 (Estabilidad y pruebas)**:
+  - Filtrado estricto de popups no solicitados en `createWebViewWith` vía `BrowserIdentity.shouldAllowScriptPopup`.
+  - Cierre ordenado de `closePopupSession()` completando paneles JS antes de anular delegados.
+  - Captura de `URL.createObjectURL` limitada al `mainFrame` con tope de `64 MB` y liberación en `revokeObjectURL`.
+  - Timeout de `4 s` + `stopLoading()` garantizado en `BrowserIdentity.probeSystemUserAgentIfNeeded()`.
+  - Límite adaptativo de WebViews vivos (baja de 4 a 2 cuando la RAM libre cae por debajo de 180 MB).
+  - Ampliada la suite `NOVABrowserTests.swift` (pruebas pendientes de ejecución en Xcode / iPad).
+

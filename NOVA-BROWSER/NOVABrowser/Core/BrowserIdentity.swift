@@ -55,6 +55,18 @@ enum BrowserIdentity {
         uaProbeWebView = probe
         uaLock.unlock()
 
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak probe] in
+            uaLock.lock()
+            let stillActive = (probe != nil && uaProbeWebView === probe)
+            if stillActive {
+                uaProbeWebView = nil
+            }
+            uaLock.unlock()
+            if stillActive {
+                probe?.stopLoading()
+            }
+        }
+
         probe.evaluateJavaScript("navigator.userAgent") { result, _ in
             let ua = (result as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             uaLock.lock()
@@ -68,8 +80,11 @@ enum BrowserIdentity {
                 }
                 measuredSystemUserAgent = normalized
             }
-            uaProbeWebView = nil
+            if uaProbeWebView === probe {
+                uaProbeWebView = nil
+            }
             uaLock.unlock()
+            probe.stopLoading()
         }
     }
 
@@ -195,5 +210,42 @@ enum BrowserIdentity {
             return "\(labels[labels.count - 3]).\(lastTwo)"
         }
         return lastTwo
+    }
+
+    /// Allows unrequested script popups ONLY when destination is nil/about:blank, a strict login host, or the same registrable domain as the opener page.
+    static func shouldAllowScriptPopup(targetURL: URL?, sourceHost: String?) -> Bool {
+        guard let url = targetURL else {
+            return true
+        }
+        let abs = url.absoluteString.lowercased()
+        if abs == "about:blank" || abs.hasPrefix("about:blank#") {
+            return true
+        }
+        guard let targetHost = url.host?.lowercased(), !targetHost.isEmpty else {
+            return false
+        }
+        if isLoginHost(targetHost) {
+            return true
+        }
+        if let sourceHost = sourceHost, !sourceHost.isEmpty {
+            return registrableDomain(of: targetHost) == registrableDomain(of: sourceHost)
+        }
+        return false
+    }
+
+    static func looksLikeUnsupportedModernJS(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        let cues = [
+            "invalid regular expression",
+            "lookbehind",
+            "syntaxerror",
+            "unexpected token",
+            "object.hasown",
+            "array.prototype.at",
+            "structuredclone",
+            "navigator.locks",
+            "is not a function"
+        ]
+        return cues.contains { lower.contains($0) }
     }
 }

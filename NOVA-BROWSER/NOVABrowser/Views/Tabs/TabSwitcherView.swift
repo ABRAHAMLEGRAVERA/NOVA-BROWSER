@@ -128,6 +128,30 @@ struct TabSwitcherView: View {
                     multiSelectFooter
                 }
             }
+            .overlay(alignment: .bottom) {
+                if let toast = viewModel.toastMessage {
+                    HStack(spacing: 12) {
+                        Text(toast)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(.white)
+
+                        if let actionTitle = viewModel.toastActionTitle {
+                            Button(actionTitle) {
+                                viewModel.triggerToastAction()
+                            }
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundColor(palette.accent)
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(Color.black.opacity(0.86))
+                    .clipShape(Capsule())
+                    .padding(.bottom, isSelectingMultiple ? 64 : 20)
+                    .transition(.opacity)
+                }
+            }
             .background(palette.canvasBackground)
             .navigationTitle(selectedSegment == .incognito ? "Pestañas privadas" : "Pestañas abiertas")
             .navigationBarTitleDisplayMode(.inline)
@@ -262,9 +286,11 @@ struct TabSwitcherView: View {
         let accentColor = tab.isIncognito ? palette.incognitoAccent : palette.accent
         let snapshot = snapshotStore.image(for: tab.id, isIncognito: tab.isIncognito)
 
-        return VStack(alignment: .leading, spacing: 0) {
-            // Card Header: left title region activates/selects card; Menu and X remain independent controls
-            HStack(spacing: 0) {
+        let closeHitSize = max(44, NovaMetrics.minTouchTarget)
+
+        return ZStack(alignment: .topTrailing) {
+            VStack(alignment: .leading, spacing: 0) {
+                // Card Header: reserves trailing space for the overlaid Menu + X buttons
                 Button {
                     handleCardTap(tab)
                 } label: {
@@ -284,129 +310,131 @@ struct TabSwitcherView: View {
 
                         Spacer(minLength: 4)
                     }
-                    .frame(minHeight: NovaMetrics.minTouchTarget)
+                    .frame(minHeight: closeHitSize)
+                    .padding(.leading, 10)
+                    .padding(.trailing, isSelectingMultiple ? 10 : closeHitSize * 2 + 4)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(isSelectingMultiple ? "Seleccionar \(tab.title)" : "Cambiar a \(tab.title)")
+                .background(palette.chromeBackground)
 
-                if !isSelectingMultiple {
-                    HStack(spacing: 0) {
-                        Menu {
-                            if let firstSameMode = displayedTabs.first, firstSameMode.id != tab.id {
-                                Button {
-                                    viewModel.moveTab(tab.id, before: firstSameMode.id)
-                                } label: {
-                                    Label("Mover al principio", systemImage: "arrow.up.to.line")
-                                }
+                Divider()
+
+                // Visual Preview (4:3 Card) with drag reordering isolated to preview area
+                Button {
+                    handleCardTap(tab)
+                } label: {
+                    ZStack(alignment: .bottomLeading) {
+                        if let snapshot = snapshot, !tab.isStartPage {
+                            Image(uiImage: snapshot)
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(height: 146)
+                                .frame(maxWidth: .infinity)
+                                .clipped()
+                        } else {
+                            VStack(spacing: 8) {
+                                Image(systemName: tab.isIncognito ? "eye.slash.fill" : (tab.isStartPage ? "sparkles" : "globe"))
+                                    .font(.system(size: 26))
+                                    .foregroundColor(accentColor.opacity(0.85))
+                                Text(tab.currentHost ?? "Página de inicio NOVA")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(palette.secondaryText)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 12)
                             }
-                            if viewModel.tabs.count > 1 {
-                                Button {
-                                    viewModel.closeOtherTabs(keeping: tab.id)
-                                } label: {
-                                    Label("Cerrar otras pestañas", systemImage: "xmark.square")
-                                }
-                            }
-                            Button(role: .destructive) {
-                                viewModel.closeTab(tab.id)
-                            } label: {
-                                Label("Cerrar pestaña", systemImage: "trash")
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.system(size: 16))
-                                .foregroundColor(palette.secondaryText)
-                                .frame(width: NovaMetrics.minTouchTarget, height: NovaMetrics.minTouchTarget)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("Opciones de \(tab.title)")
-
-                        Button {
-                            viewModel.closeTab(tab.id)
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 18))
-                                .foregroundColor(palette.secondaryText)
-                                .frame(width: NovaMetrics.minTouchTarget, height: NovaMetrics.minTouchTarget)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Cerrar \(tab.title)")
-                    }
-                }
-            }
-            .padding(.leading, 10)
-            .padding(.trailing, 2)
-            .padding(.vertical, 2)
-            .background(palette.chromeBackground)
-
-            Divider()
-
-            // Visual Preview (4:3 Card)
-            Button {
-                handleCardTap(tab)
-            } label: {
-                ZStack(alignment: .bottomLeading) {
-                    if let snapshot = snapshot, !tab.isStartPage {
-                        Image(uiImage: snapshot)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
                             .frame(height: 146)
                             .frame(maxWidth: .infinity)
-                            .clipped()
-                    } else {
-                        VStack(spacing: 8) {
-                            Image(systemName: tab.isIncognito ? "eye.slash.fill" : (tab.isStartPage ? "sparkles" : "globe"))
-                                .font(.system(size: 26))
-                                .foregroundColor(accentColor.opacity(0.85))
-                            Text(tab.currentHost ?? "Página de inicio NOVA")
-                                .font(.system(size: 12))
-                                .foregroundColor(palette.secondaryText)
-                                .lineLimit(1)
-                                .padding(.horizontal, 12)
+                            .background(palette.subtleFill)
                         }
-                        .frame(height: 146)
-                        .frame(maxWidth: .infinity)
-                        .background(palette.subtleFill)
-                    }
 
-                    HStack(spacing: 6) {
-                        if tab.isDesktopMode {
-                            Text("Escritorio")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(Color.black.opacity(0.68))
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        HStack(spacing: 6) {
+                            if tab.isDesktopMode {
+                                Text("Escritorio")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.black.opacity(0.68))
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
+                            Spacer()
+                            if isActive {
+                                Text("Activa")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(accentColor)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            }
                         }
-                        Spacer()
-                        if isActive {
-                            Text("Activa")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 3)
-                                .background(accentColor)
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        }
+                        .padding(8)
                     }
-                    .padding(8)
+                    .contentShape(Rectangle())
                 }
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .onDrag {
+                    draggedTabID = tab.id
+                    return NSItemProvider(object: tab.id.uuidString as NSString)
+                }
             }
-            .buttonStyle(.plain)
-            .onDrag {
-                draggedTabID = tab.id
-                return NSItemProvider(object: tab.id.uuidString as NSString)
+            .background(palette.elevatedSurface)
+            .overlay(
+                RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous)
+                    .stroke((isSelected || isActive) ? accentColor : palette.border, lineWidth: (isSelected || isActive) ? 2 : 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous))
+
+            // Overlaid controls completely outside the card VStack and drag/tap gestures
+            if !isSelectingMultiple {
+                HStack(spacing: 0) {
+                    Menu {
+                        if let firstSameMode = displayedTabs.first, firstSameMode.id != tab.id {
+                            Button {
+                                viewModel.moveTab(tab.id, before: firstSameMode.id)
+                            } label: {
+                                Label("Mover al principio", systemImage: "arrow.up.to.line")
+                            }
+                        }
+                        if viewModel.tabs.count > 1 {
+                            Button {
+                                viewModel.closeOtherTabs(keeping: tab.id)
+                            } label: {
+                                Label("Cerrar otras pestañas", systemImage: "xmark.square")
+                            }
+                        }
+                        Button(role: .destructive) {
+                            viewModel.closeTab(tab.id)
+                        } label: {
+                            Label("Cerrar pestaña", systemImage: "trash")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 16))
+                            .foregroundColor(palette.secondaryText)
+                            .frame(width: closeHitSize, height: closeHitSize)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("Opciones de \(tab.title)")
+
+                    Button {
+                        viewModel.closeTab(tab.id)
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 18))
+                            .foregroundColor(palette.secondaryText)
+                            .frame(width: closeHitSize, height: closeHitSize)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Cerrar \(tab.title)")
+                }
+                .padding(.top, 1)
+                .padding(.trailing, 2)
             }
         }
-        .background(palette.elevatedSurface)
-        .overlay(
-            RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous)
-                .stroke((isSelected || isActive) ? accentColor : palette.border, lineWidth: (isSelected || isActive) ? 2 : 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous))
     }
 
     @ViewBuilder

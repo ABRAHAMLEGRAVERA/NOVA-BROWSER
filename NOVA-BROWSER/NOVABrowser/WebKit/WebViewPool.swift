@@ -82,6 +82,13 @@ final class WebViewPool {
         ) { [weak self] _ in
             Task { @MainActor in
                 guard let self = self else { return }
+                NovaDiagnosticsLogger.shared.recordBreadcrumb(
+                    action: "memoria",
+                    rawURL: nil,
+                    isIncognito: false,
+                    liveWebViewCount: self.runtimes.count,
+                    details: "didReceiveMemoryWarningNotification -> evict background tabs"
+                )
                 // Never destroy the active tab on low memory; save and evict only background tabs
                 self.evictBackgroundWebViews(keepingActiveID: self.lastActiveTabID)
             }
@@ -92,6 +99,10 @@ final class WebViewPool {
         if let observer = memoryWarningObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+    }
+
+    var liveWebViewsCount: Int {
+        runtimes.count
     }
 
     func runtime(for tabID: UUID) -> WebTabRuntime? {
@@ -113,10 +124,8 @@ final class WebViewPool {
     func getOrCreateRuntime(
         for tab: BrowserTab,
         adBlockerRuleList: WKContentRuleList?,
-        adBlockerEnabled: Bool,
+        settings: BrowserSettings,
         isWhitelisted: Bool,
-        forceDarkWebPages: Bool,
-        videoPerformanceMode: Bool,
         coordinatorFactory: (UUID) -> WebViewCoordinator
     ) -> WebTabRuntime {
         lastActiveTabID = tab.id
@@ -143,7 +152,7 @@ final class WebViewPool {
         config.allowsPictureInPictureMediaPlayback = true
         config.allowsAirPlayForMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
-        // Allow async JS-initiated OAuth popups (ChatGPT, YouTube, etc.); createWebViewWith filters ad popups.
+        // Allow async JS-initiated OAuth popups (ChatGPT, YouTube, etc.); createWebViewWith restricts script popups.
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         if #available(iOS 15.4, *) {
             config.preferences.isElementFullscreenEnabled = true
@@ -162,13 +171,14 @@ final class WebViewPool {
         userContent.add(weakHandler, name: "novaVideo")
         userContent.add(weakHandler, name: "novaPageEvent")
         userContent.add(weakHandler, name: "novaBlobDownload")
-        userContent.addUserScript(Self.makeVideoAndFullscreenEarlyScript())
-        userContent.addUserScript(Self.makeShieldAndVideoEndScript(
-            forceDarkWebPages: forceDarkWebPages,
-            videoPerformanceMode: videoPerformanceMode
+        userContent.add(weakHandler, name: "novaJSError")
+        userContent.addUserScript(Self.makeJSErrorMonitorScript())
+        userContent.addUserScript(Self.makeVideoAndFullscreenEarlyScript(
+            enableBlobDownloadCapture: settings.enableBlobDownloadCapture
         ))
+        userContent.addUserScript(Self.makeShieldAndVideoEndScript(settings: settings))
 
-        if adBlockerEnabled, !isWhitelisted, let ruleList = adBlockerRuleList {
+        if settings.adBlockerEnabled, !isWhitelisted, let ruleList = adBlockerRuleList {
             userContent.add(ruleList)
         }
         config.userContentController = userContent
@@ -226,6 +236,44 @@ final class WebViewPool {
                 )
             )
             runtime.webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    func updateScriptFeatureFlags(_ settings: BrowserSettings) {
+        let ytFlag = settings.enableYouTubeScripts ? "true" : "false"
+        let dynFlag = settings.enableDynamicTranslator ? "true" : "false"
+        let blobFlag = settings.enableBlobDownloadCapture ? "true" : "false"
+        let pwdFlag = settings.enablePasswordAutofill ? "true" : "false"
+        let adFlag = settings.adBlockerEnabled ? "true" : "false"
+
+        let runtimeUpdateJS = """
+        (function() {
+            window.__novaFlags = {
+                youtubeScripts: \(ytFlag),
+                dynamicTranslator: \(dynFlag),
+                blobCapture: \(blobFlag),
+                passwordAutofill: \(pwdFlag),
+                adBlocker: \(adFlag)
+            };
+            if (!\(ytFlag) && window.__novaYTInterval) {
+                clearInterval(window.__novaYTInterval);
+                window.__novaYTInterval = null;
+            }
+            if (!\(dynFlag) && typeof window.__novaEnableDynamicTranslation === 'function') {
+                window.__novaEnableDynamicTranslation(false);
+            }
+        })();
+        """
+
+        for (_, runtime) in runtimes {
+            let controller = runtime.webView.configuration.userContentController
+            controller.removeAllUserScripts()
+            controller.addUserScript(Self.makeJSErrorMonitorScript())
+            controller.addUserScript(Self.makeVideoAndFullscreenEarlyScript(
+                enableBlobDownloadCapture: settings.enableBlobDownloadCapture
+            ))
+            controller.addUserScript(Self.makeShieldAndVideoEndScript(settings: settings))
+            runtime.webView.evaluateJavaScript(runtimeUpdateJS, completionHandler: nil)
         }
     }
 
@@ -390,11 +438,22 @@ final class WebViewPool {
     }
 
     private func evictIfNeeded(excluding activeID: UUID) {
-        while runtimes.count >= Self.maxLiveWebViewsForiPadAir2 {
+        let availBytes = NovaDiagnosticsLogger.availableMemoryBytes()
+        let lowMemoryThreshold: UInt64 = 180 * 1024 * 1024
+        let effectiveMax = (availBytes > 0 && availBytes < lowMemoryThreshold) ? 2 : Self.maxLiveWebViewsForiPadAir2
+
+        while runtimes.count >= effectiveMax {
             let oldest = runtimes.values
                 .filter { $0.tabID != activeID }
                 .min { $0.lastUsedAt < $1.lastUsedAt }
             guard let victim = oldest else { break }
+            NovaDiagnosticsLogger.shared.recordBreadcrumb(
+                action: "memoria",
+                rawURL: nil,
+                isIncognito: victim.isIncognito,
+                liveWebViewCount: runtimes.count,
+                details: "Evict WebView limite=\(effectiveMax) ram=\(availBytes / (1024 * 1024))MB"
+            )
             storeInteractionState(for: victim.tabID, isIncognito: victim.isIncognito)
             victim.tearDown()
             runtimes.removeValue(forKey: victim.tabID)
@@ -442,59 +501,138 @@ final class WebViewPool {
 
     // MARK: - UserScripts
 
-    private static func makeVideoAndFullscreenEarlyScript() -> WKUserScript {
+    private static func makeJSErrorMonitorScript() -> WKUserScript {
+        let js = """
+        (function() {
+            if (window.top !== window.self) return;
+            if (window.__novaJSErrorHooked) return;
+            window.__novaJSErrorHooked = true;
+            window.__novaJSErrors = [];
+
+            function cleanURL(raw) {
+                if (!raw || typeof raw !== 'string') return '';
+                return raw.split('?')[0].split('#')[0].slice(0, 180);
+            }
+
+            function pushError(type, message, source, line) {
+                try {
+                    var entry = {
+                        type: String(type || 'error').slice(0, 40),
+                        message: String(message || 'Error JavaScript').slice(0, 240),
+                        source: cleanURL(source),
+                        line: Number(line) || 0
+                    };
+                    if (window.__novaJSErrors.length >= 30) {
+                        window.__novaJSErrors.shift();
+                    }
+                    window.__novaJSErrors.push(entry);
+                    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.novaJSError) {
+                        window.webkit.messageHandlers.novaJSError.postMessage(entry);
+                    }
+                } catch (e) {}
+            }
+
+            window.addEventListener('error', function(event) {
+                var msg = event.message || (event.error && event.error.message) || 'Script error';
+                var name = (event.error && event.error.name) ? String(event.error.name) : 'error';
+                if (msg && event.error && event.error.name && msg.indexOf(event.error.name) === -1) {
+                    msg = event.error.name + ': ' + msg;
+                }
+                pushError(name, msg, event.filename || location.href, event.lineno || 0);
+            }, true);
+
+            window.addEventListener('unhandledrejection', function(event) {
+                var reason = event && event.reason;
+                var msg = '';
+                var name = 'unhandledrejection';
+                if (reason && typeof reason === 'object') {
+                    if (reason.name) name = String(reason.name);
+                    msg = reason.message ? (name + ': ' + reason.message) : String(reason);
+                } else {
+                    msg = String(reason || 'Unhandled promise rejection');
+                }
+                pushError(name, msg, location.href, 0);
+            }, true);
+        })();
+        """
+        return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    }
+
+    private static func makeVideoAndFullscreenEarlyScript(enableBlobDownloadCapture: Bool) -> WKUserScript {
+        let blobCaptureFlag = enableBlobDownloadCapture ? "true" : "false"
         let js = """
         (function() {
             if (window.__novaVideoEarly) return;
             window.__novaVideoEarly = true;
 
             try {
-                var blobRegistry = new Map();
-                var origCreateObjectURL = URL.createObjectURL;
-                var origRevokeObjectURL = URL.revokeObjectURL;
-                if (typeof origCreateObjectURL === 'function') {
-                    URL.createObjectURL = function(obj) {
-                        var url = origCreateObjectURL.apply(this, arguments);
-                        try {
-                            if (typeof url === 'string' && obj instanceof Blob) {
-                                if (blobRegistry.size >= 16) {
-                                    var oldestKey = blobRegistry.keys().next().value;
-                                    blobRegistry.delete(oldestKey);
+                if (\(blobCaptureFlag) && window.top === window.self) {
+                    var blobRegistry = new Map();
+                    var trackedBytes = 0;
+                    var maxTrackedTotalBytes = 64 * 1024 * 1024;
+                    var origCreateObjectURL = URL.createObjectURL;
+                    var origRevokeObjectURL = URL.revokeObjectURL;
+
+                    function evictOldestBlob() {
+                        var oldestKey = blobRegistry.keys().next().value;
+                        if (oldestKey === undefined) return;
+                        var entry = blobRegistry.get(oldestKey);
+                        blobRegistry.delete(oldestKey);
+                        if (entry && entry.size) {
+                            trackedBytes = Math.max(0, trackedBytes - entry.size);
+                        }
+                    }
+
+                    if (typeof origCreateObjectURL === 'function') {
+                        URL.createObjectURL = function(obj) {
+                            var url = origCreateObjectURL.apply(this, arguments);
+                            try {
+                                if (typeof url === 'string' && obj instanceof Blob) {
+                                    var size = Number(obj.size) || 0;
+                                    if (size <= maxTrackedTotalBytes) {
+                                        while (blobRegistry.size >= 16 || (trackedBytes + size > maxTrackedTotalBytes && blobRegistry.size > 0)) {
+                                            evictOldestBlob();
+                                        }
+                                        blobRegistry.set(url, { blob: obj, size: size });
+                                        trackedBytes += size;
+                                    }
                                 }
-                                blobRegistry.set(url, obj);
+                            } catch (e) {}
+                            return url;
+                        };
+                    }
+                    if (typeof origRevokeObjectURL === 'function') {
+                        URL.revokeObjectURL = function(url) {
+                            try {
+                                var entry = blobRegistry.get(url);
+                                if (entry) {
+                                    blobRegistry.delete(url);
+                                    trackedBytes = Math.max(0, trackedBytes - (entry.size || 0));
+                                }
+                            } catch (e) {}
+                            return origRevokeObjectURL.apply(this, arguments);
+                        };
+                    }
+                    window.__novaGetTrackedBlob = function(url) {
+                        var entry = blobRegistry.get(url);
+                        return entry ? entry.blob : null;
+                    };
+
+                    var origAnchorClick = HTMLAnchorElement.prototype.click;
+                    HTMLAnchorElement.prototype.click = function() {
+                        try {
+                            var href = this.getAttribute ? this.getAttribute('href') : this.href;
+                            if (href && typeof href === 'string' && href.indexOf('blob:') === 0) {
+                                var dlName = (this.getAttribute && this.getAttribute('download')) || this.download || 'archivo';
+                                if (typeof window.__novaStreamBlobURL === 'function') {
+                                    window.__novaStreamBlobURL(href, dlName);
+                                    return;
+                                }
                             }
                         } catch (e) {}
-                        return url;
+                        return origAnchorClick.apply(this, arguments);
                     };
                 }
-                if (typeof origRevokeObjectURL === 'function') {
-                    URL.revokeObjectURL = function(url) {
-                        if (blobRegistry.has(url)) {
-                            setTimeout(function() {
-                                blobRegistry.delete(url);
-                            }, 15000);
-                        }
-                        return origRevokeObjectURL.apply(this, arguments);
-                    };
-                }
-                window.__novaGetTrackedBlob = function(url) {
-                    return blobRegistry.get(url) || null;
-                };
-
-                var origAnchorClick = HTMLAnchorElement.prototype.click;
-                HTMLAnchorElement.prototype.click = function() {
-                    try {
-                        var href = this.getAttribute ? this.getAttribute('href') : this.href;
-                        if (href && typeof href === 'string' && href.indexOf('blob:') === 0) {
-                            var dlName = (this.getAttribute && this.getAttribute('download')) || this.download || 'archivo';
-                            if (typeof window.__novaStreamBlobURL === 'function') {
-                                window.__novaStreamBlobURL(href, dlName);
-                                return;
-                            }
-                        }
-                    } catch (e) {}
-                    return origAnchorClick.apply(this, arguments);
-                };
             } catch (e) {}
 
             try {
@@ -687,16 +825,25 @@ final class WebViewPool {
         return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false)
     }
 
-    private static func makeShieldAndVideoEndScript(
-        forceDarkWebPages: Bool,
-        videoPerformanceMode: Bool
-    ) -> WKUserScript {
-        let perfFlag = videoPerformanceMode ? "true" : "false"
-        let darkJS = forceDarkModeToggleJS(enabled: forceDarkWebPages)
+    private static func makeShieldAndVideoEndScript(settings: BrowserSettings) -> WKUserScript {
+        let perfFlag = settings.videoPerformanceMode ? "true" : "false"
+        let ytFlag = settings.enableYouTubeScripts ? "true" : "false"
+        let dynTransFlag = settings.enableDynamicTranslator ? "true" : "false"
+        let blobFlag = settings.enableBlobDownloadCapture ? "true" : "false"
+        let pwdFlag = settings.enablePasswordAutofill ? "true" : "false"
+        let adBlockFlag = settings.adBlockerEnabled ? "true" : "false"
+        let darkJS = forceDarkModeToggleJS(enabled: settings.forceDarkWebPages)
         let js = """
         (function() {
             if (window.__novaShieldInjected) return;
             window.__novaShieldInjected = true;
+            window.__novaFlags = {
+                youtubeScripts: \(ytFlag),
+                dynamicTranslator: \(dynTransFlag),
+                blobCapture: \(blobFlag),
+                passwordAutofill: \(pwdFlag),
+                adBlocker: \(adBlockFlag)
+            };
 
             var isTopFrame = (window.top === window.self);
             var isPopupWindow = false;
@@ -752,7 +899,7 @@ final class WebViewPool {
             }
 
             var host = (location.hostname || '').toLowerCase();
-            var isYouTube = (host === 'www.youtube.com' || host === 'm.youtube.com' || host === 'youtube.com') && isTopFrame;
+            var isYouTube = \(ytFlag) && (host === 'www.youtube.com' || host === 'm.youtube.com' || host === 'youtube.com') && isTopFrame;
 
             if (\(perfFlag) && isYouTube) {
                 var style = document.createElement('style');
@@ -895,6 +1042,7 @@ final class WebViewPool {
 
             var lastSweepAt = 0;
             function sweepAdContainers(force) {
+                if (!(window.__novaFlags && window.__novaFlags.adBlocker)) return;
                 var now = Date.now();
                 if (!force && (now - lastSweepAt) < 1800) return;
                 lastSweepAt = now;
@@ -1216,6 +1364,11 @@ final class WebViewPool {
                     clearInterval(window.__novaYTInterval);
                 }
                 window.__novaYTInterval = setInterval(function() {
+                    if (!(window.__novaFlags && window.__novaFlags.youtubeScripts)) {
+                        clearInterval(window.__novaYTInterval);
+                        window.__novaYTInterval = null;
+                        return;
+                    }
                     if (document.hidden) return;
                     if (location.href !== lastHref) {
                         lastHref = location.href;
@@ -1302,6 +1455,7 @@ final class WebViewPool {
             window.__novaStreamBlobURL = streamBlobURL;
 
             document.addEventListener('click', function(e) {
+                if (!(window.__novaFlags && window.__novaFlags.blobCapture)) return;
                 var anchor = e.target && e.target.closest ? e.target.closest('a[href^="blob:"]') : null;
                 if (anchor && (anchor.hasAttribute('download') || (anchor.getAttribute('href') || '').indexOf('blob:') === 0)) {
                     var href = anchor.getAttribute('href');
@@ -1367,6 +1521,7 @@ final class WebViewPool {
                         },
                         metaViewport: metaViewport ? metaViewport.getAttribute('content') : null,
                         docOverflowX: docStyle ? docStyle.overflowX : null,
+                        jsErrors: Array.isArray(window.__novaJSErrors) ? window.__novaJSErrors : [],
                         bodyMetrics: bodyStyle ? {
                             width: bodyStyle.width,
                             marginLeft: bodyStyle.marginLeft,
@@ -1411,6 +1566,7 @@ final class WebViewPool {
 
             function emitSaveCredential(pwdInput) {
                 try {
+                    if (!(window.__novaFlags && window.__novaFlags.passwordAutofill)) return;
                     if (!pwdInput || !pwdInput.value || pwdInput.value.length < 1) return;
                     var host = (location.hostname || '').toLowerCase();
                     if (!host || isAuthHostname(host)) return;
@@ -1428,6 +1584,7 @@ final class WebViewPool {
             }
 
             document.addEventListener('submit', function(e) {
+                if (!(window.__novaFlags && window.__novaFlags.passwordAutofill)) return;
                 var form = e.target;
                 if (!form || !form.querySelector) return;
                 var pwd = form.querySelector('input[type="password"]');
@@ -1435,11 +1592,13 @@ final class WebViewPool {
             }, true);
 
             document.addEventListener('click', function(e) {
-                var submitBtn = e.target && e.target.closest ? e.target.closest('button[type="submit"], input[type="submit"], button[id*="login" i], button[id*="signin" i], button[name*="login" i]') : null;
-                if (submitBtn) {
-                    var scope = submitBtn.form || submitBtn.closest('div, section, main') || document;
-                    var pwd = scope.querySelector('input[type="password"]');
-                    if (pwd && pwd.value) emitSaveCredential(pwd);
+                if (window.__novaFlags && window.__novaFlags.passwordAutofill) {
+                    var submitBtn = e.target && e.target.closest ? e.target.closest('button[type="submit"], input[type="submit"], button[id*="login" i], button[id*="signin" i], button[name*="login" i]') : null;
+                    if (submitBtn) {
+                        var scope = submitBtn.form || submitBtn.closest('div, section, main') || document;
+                        var pwd = scope.querySelector('input[type="password"]');
+                        if (pwd && pwd.value) emitSaveCredential(pwd);
+                    }
                 }
 
                 var fsBtn = e.target && e.target.closest ? e.target.closest('.ytp-fullscreen-button, .fullscreen-icon, .ytm-fullscreen-button, button[aria-label*="Pantalla completa"], button[aria-label*="pantalla completa"], button[aria-label*="Full screen"], button[aria-label*="Fullscreen"]') : null;
@@ -1639,9 +1798,13 @@ final class WebViewPool {
                         window.__novaTransObserver = null;
                     }
                     clearTimeout(window.__novaTransDebounce);
-                    if (!enable || !document.body) return;
+                    if (!enable || !(window.__novaFlags && window.__novaFlags.dynamicTranslator) || !document.body) return;
                     var passes = 0;
                     window.__novaTransObserver = new MutationObserver(function(mutations) {
+                        if (!(window.__novaFlags && window.__novaFlags.dynamicTranslator)) {
+                            window.__novaEnableDynamicTranslation(false);
+                            return;
+                        }
                         if (window.__novaApplyingTranslation || passes >= 6) return;
                         var addedNodes = false;
                         for (var i = 0; i < mutations.length; i++) {

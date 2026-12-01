@@ -21,8 +21,14 @@ struct SettingsView: View {
         }
     }
 
+    private struct ExportedLogItem: Identifiable {
+        let id = UUID()
+        let url: URL
+    }
+
     @State private var breakdown = StorageBreakdown()
     @State private var activeAlert: SettingsAlertType? = nil
+    @State private var exportedLogItem: ExportedLogItem? = nil
 
     private var appVersionText: String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
@@ -300,10 +306,10 @@ struct SettingsView: View {
                     .foregroundColor(.red)
                 }
 
-                // 8. Avanzado
+                // 8. Avanzado y Diagnóstico
                 Section(
-                    header: Text("Avanzado"),
-                    footer: Text("La optimización de vídeo reduce animaciones pesadas de YouTube en iPad Air 2 y habilita Picture in Picture.")
+                    header: Text("Avanzado y Diagnóstico"),
+                    footer: Text("El archivo log.txt reúne actividad reciente, errores JS, terminaciones de WebKit y diagnósticos MetricKit sin incluir contraseñas, cookies, consultas ni URLs privadas.")
                 ) {
                     Toggle("Optimización de vídeo y YouTube", isOn: Binding(
                         get: { viewModel.settings.videoPerformanceMode },
@@ -312,10 +318,52 @@ struct SettingsView: View {
                         }
                     ))
 
+                    Button {
+                        if let url = viewModel.createExportLogFileURL() {
+                            exportedLogItem = ExportedLogItem(url: url)
+                        } else {
+                            viewModel.showToast("No se pudo generar log.txt")
+                        }
+                    } label: {
+                        Label("Generar y exportar log.txt", systemImage: "doc.text.fill")
+                    }
+
+                    Button {
+                        viewModel.copyFullLogToClipboard()
+                    } label: {
+                        Label("Copiar log completo al portapapeles", systemImage: "doc.on.doc")
+                    }
+
+                    Button("Copiar registro de actividad (breadcrumbs)") {
+                        viewModel.copyBreadcrumbsLog()
+                    }
+
+                    Button("Copiar registro de fallos (MetricKit)") {
+                        viewModel.copyCrashDiagnostics()
+                    }
+
                     Button("Copiar diagnóstico de la página activa") {
                         viewModel.copyPageDiagnostics()
                     }
 
+                    HStack {
+                        Text("RAM disponible")
+                        Spacer()
+                        Text("\(NovaDiagnosticsLogger.availableMemoryBytes() / (1024 * 1024)) MB")
+                            .foregroundColor(.secondary)
+                    }
+                    HStack {
+                        Text("WebViews vivos")
+                        Spacer()
+                        Text("\(viewModel.webViewPool.liveWebViewsCount)")
+                            .foregroundColor(.secondary)
+                    }
+                    HStack {
+                        Text("Errores JS / MetricKit")
+                        Spacer()
+                        Text("\(viewModel.diagnosticsLogger.recentJSErrors().count) / \(viewModel.diagnosticsLogger.metricKitDiagnostics().count)")
+                            .foregroundColor(.secondary)
+                    }
                     HStack {
                         Text("Aplicación")
                         Spacer()
@@ -341,6 +389,54 @@ struct SettingsView: View {
                             .foregroundColor(.secondary)
                     }
                 }
+
+                // 9. Aislamiento de scripts (diagnóstico)
+                Section(
+                    header: Text("Aislamiento de scripts (diagnóstico)"),
+                    footer: Text("Permite activar o desactivar por separado cada módulo inyectado de NOVA para aislar fallos en sitios concretos.")
+                ) {
+                    Toggle("Scripts de YouTube", isOn: Binding(
+                        get: { viewModel.settings.enableYouTubeScripts },
+                        set: { value in
+                            viewModel.updateSettings { $0.enableYouTubeScripts = value }
+                        }
+                    ))
+
+                    Toggle("Traductor dinámico", isOn: Binding(
+                        get: { viewModel.settings.enableDynamicTranslator },
+                        set: { value in
+                            viewModel.updateSettings { $0.enableDynamicTranslator = value }
+                        }
+                    ))
+
+                    Toggle("Captura de blobs y descargas", isOn: Binding(
+                        get: { viewModel.settings.enableBlobDownloadCapture },
+                        set: { value in
+                            viewModel.updateSettings { $0.enableBlobDownloadCapture = value }
+                        }
+                    ))
+
+                    Toggle("Autorrelleno de contraseñas", isOn: Binding(
+                        get: { viewModel.settings.enablePasswordAutofill },
+                        set: { value in
+                            viewModel.updateSettings { $0.enablePasswordAutofill = value }
+                        }
+                    ))
+
+                    Toggle("Detección de página en blanco", isOn: Binding(
+                        get: { viewModel.settings.enableBlankPageDetection },
+                        set: { value in
+                            viewModel.updateSettings { $0.enableBlankPageDetection = value }
+                        }
+                    ))
+
+                    Toggle("Bloqueador de anuncios", isOn: Binding(
+                        get: { viewModel.settings.adBlockerEnabled },
+                        set: { value in
+                            viewModel.setAdBlockerEnabled(value)
+                        }
+                    ))
+                }
             }
             .navigationTitle("Ajustes")
             .navigationBarTitleDisplayMode(.inline)
@@ -353,6 +449,9 @@ struct SettingsView: View {
             }
             .onAppear {
                 refreshStorage()
+            }
+            .sheet(item: $exportedLogItem) { item in
+                ShareSheetView(activityItems: [item.url])
             }
             .alert(item: $activeAlert) { alertType in
                 switch alertType {
