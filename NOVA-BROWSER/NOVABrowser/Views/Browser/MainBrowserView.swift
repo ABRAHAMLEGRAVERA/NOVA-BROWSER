@@ -71,6 +71,8 @@ struct MainBrowserView: View {
                             onBack: { viewModel.goBack() },
                             onHome: { viewModel.goHome() }
                         )
+                    } else if let httpCandidate = viewModel.activeTab.httpFallbackCandidateURLString, !viewModel.activeTab.isStartPage {
+                        httpFallbackWarningOverlay(candidateURLString: httpCandidate)
                     }
 
                     // Non-intrusive Blank Page Recovery Banner
@@ -175,45 +177,156 @@ struct MainBrowserView: View {
             }
         }
         .sheet(item: $viewModel.activePopupSession, onDismiss: {
-            viewModel.closePopupSession()
+            viewModel.handlePopupSheetDismissed()
         }) { session in
             WebPopupSheetView(session: session, onClose: {
                 viewModel.closePopupSession()
             })
             .preferredColorScheme(viewModel.resolvedColorScheme)
         }
-        .alert(
-            "Traducir con Google Translate",
-            isPresented: Binding(
-                get: { viewModel.pendingTranslationLanguage != nil },
-                set: { if !$0 { viewModel.pendingTranslationLanguage = nil } }
-            )
-        ) {
-            Button("Traducir página") {
-                viewModel.confirmTranslationPrivacyAndTranslate()
+        .alert(item: activeBrowserAlertBinding) { alertType in
+            switch alertType {
+            case .translationPrivacy:
+                return Alert(
+                    title: Text("Traducir con Google Translate"),
+                    message: Text("El texto visible de esta página se enviará al servicio externo de Google Translate para mostrarlo en el idioma seleccionado."),
+                    primaryButton: .default(Text("Traducir página")) {
+                        viewModel.confirmTranslationPrivacyAndTranslate()
+                    },
+                    secondaryButton: .cancel(Text("Cancelar")) {
+                        viewModel.pendingTranslationLanguage = nil
+                    }
+                )
+            case .systemBrowserSignIn:
+                return Alert(
+                    title: Text("Inicio de sesión restringido en WebView"),
+                    message: Text(viewModel.systemBrowserSignInAlertMessage),
+                    primaryButton: .default(Text("Abrir en Safari")) {
+                        viewModel.openPendingSignInInSafari()
+                    },
+                    secondaryButton: .cancel(Text("Cancelar")) {
+                        viewModel.pendingSystemBrowserSignInURL = nil
+                    }
+                )
             }
-            Button("Cancelar", role: .cancel) {
-                viewModel.pendingTranslationLanguage = nil
-            }
-        } message: {
-            Text("El texto visible de esta página se enviará al servicio externo de Google Translate para mostrarlo en el idioma seleccionado.")
         }
-        .alert(
-            "Inicio de sesión restringido en WebView",
-            isPresented: Binding(
-                get: { viewModel.pendingSystemBrowserSignInURL != nil },
-                set: { if !$0 { viewModel.pendingSystemBrowserSignInURL = nil } }
-            )
-        ) {
-            Button("Abrir en Safari") {
-                viewModel.openPendingSignInInSafari()
+    }
+
+    private enum BrowserAlertType: Identifiable {
+        case translationPrivacy
+        case systemBrowserSignIn
+
+        var id: Int {
+            switch self {
+            case .translationPrivacy: return 1
+            case .systemBrowserSignIn: return 2
             }
-            Button("Cancelar", role: .cancel) {
-                viewModel.pendingSystemBrowserSignInURL = nil
-            }
-        } message: {
-            Text("Este proveedor bloquea el acceso integrado por seguridad (403 disallowed_useragent). Puedes continuar el inicio de sesión directamente en Safari.")
         }
+    }
+
+    private var activeBrowserAlertBinding: Binding<BrowserAlertType?> {
+        Binding(
+            get: {
+                if viewModel.pendingSystemBrowserSignInURL != nil {
+                    return .systemBrowserSignIn
+                }
+                if viewModel.pendingTranslationLanguage != nil {
+                    return .translationPrivacy
+                }
+                return nil
+            },
+            set: { newValue in
+                if newValue == nil {
+                    viewModel.pendingSystemBrowserSignInURL = nil
+                    viewModel.pendingTranslationLanguage = nil
+                }
+            }
+        )
+    }
+
+    private func httpFallbackWarningOverlay(candidateURLString: String) -> some View {
+        VStack(spacing: 18) {
+            Spacer()
+
+            ZStack {
+                Circle()
+                    .fill(palette.shieldPaused.opacity(0.16))
+                    .frame(width: 68, height: 68)
+
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundColor(palette.shieldPaused)
+            }
+
+            VStack(spacing: 6) {
+                Text("Este sitio no admite HTTPS")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundColor(palette.primaryText)
+
+                Text(candidateURLString)
+                    .font(.system(size: 12))
+                    .foregroundColor(palette.secondaryText)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+
+                Text("NOVA intentó abrir este sitio mediante una conexión cifrada (HTTPS), pero el servidor no respondió. Continuar mediante HTTP enviará los datos sin cifrado.")
+                    .font(.system(size: 13.5))
+                    .foregroundColor(palette.secondaryText)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 4)
+            }
+            .frame(maxWidth: 460)
+
+            HStack(spacing: 12) {
+                if viewModel.activeTab.canGoBack {
+                    Button {
+                        viewModel.goBack()
+                    } label: {
+                        Label("Volver atrás", systemImage: "chevron.left")
+                            .font(.system(size: 14, weight: .semibold))
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                            .background(palette.accent)
+                            .foregroundColor(.white)
+                            .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.smallCornerRadius, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    viewModel.goHome()
+                } label: {
+                    Label("Inicio", systemImage: "house")
+                        .font(.system(size: 14, weight: .medium))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(palette.subtleFill)
+                        .foregroundColor(palette.primaryText)
+                        .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.smallCornerRadius, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    viewModel.proceedWithoutHTTPSEncryption()
+                } label: {
+                    Text("Continuar sin cifrar")
+                        .font(.system(size: 14, weight: .semibold))
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(palette.shieldPaused.opacity(0.18))
+                        .foregroundColor(palette.shieldPaused)
+                        .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.smallCornerRadius, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.top, 4)
+
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(palette.canvasBackground)
     }
 
     private var blankPageBanner: some View {

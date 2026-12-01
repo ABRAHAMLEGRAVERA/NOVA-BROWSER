@@ -108,10 +108,6 @@ struct TabSwitcherView: View {
                         LazyVGrid(columns: columns, spacing: 16) {
                             ForEach(displayedTabs) { tab in
                                 tabCard(tab)
-                                    .onDrag {
-                                        draggedTabID = tab.id
-                                        return NSItemProvider(object: tab.id.uuidString as NSString)
-                                    }
                                     .onDrop(
                                         of: [UTType.text],
                                         delegate: TabDropDelegate(
@@ -247,6 +243,19 @@ struct TabSwitcherView: View {
         .overlay(Rectangle().frame(height: 0.5).foregroundColor(palette.border), alignment: .top)
     }
 
+    private func handleCardTap(_ tab: BrowserTab) {
+        if isSelectingMultiple {
+            if selectedTabIDs.contains(tab.id) {
+                selectedTabIDs.remove(tab.id)
+            } else {
+                selectedTabIDs.insert(tab.id)
+            }
+        } else {
+            viewModel.selectTab(tab.id)
+            presentationMode.wrappedValue.dismiss()
+        }
+    }
+
     private func tabCard(_ tab: BrowserTab) -> some View {
         let isActive = tab.id == viewModel.activeTabID
         let isSelected = selectedTabIDs.contains(tab.id)
@@ -254,90 +263,142 @@ struct TabSwitcherView: View {
         let snapshot = snapshotStore.image(for: tab.id, isIncognito: tab.isIncognito)
 
         return VStack(alignment: .leading, spacing: 0) {
-            // Card Header
-            HStack(spacing: 8) {
-                if isSelectingMultiple {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 18))
-                        .foregroundColor(isSelected ? accentColor : palette.secondaryText)
-                } else {
-                    tabFavicon(for: tab, accentColor: accentColor)
+            // Card Header: left title region activates/selects card; Menu and X remain independent controls
+            HStack(spacing: 0) {
+                Button {
+                    handleCardTap(tab)
+                } label: {
+                    HStack(spacing: 8) {
+                        if isSelectingMultiple {
+                            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                .font(.system(size: 18))
+                                .foregroundColor(isSelected ? accentColor : palette.secondaryText)
+                        } else {
+                            tabFavicon(for: tab, accentColor: accentColor)
+                        }
+
+                        Text(tab.title)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(palette.primaryText)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 4)
+                    }
+                    .frame(minHeight: NovaMetrics.minTouchTarget)
+                    .contentShape(Rectangle())
                 }
-
-                Text(tab.title)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundColor(palette.primaryText)
-                    .lineLimit(1)
-
-                Spacer(minLength: 4)
+                .buttonStyle(.plain)
+                .accessibilityLabel(isSelectingMultiple ? "Seleccionar \(tab.title)" : "Cambiar a \(tab.title)")
 
                 if !isSelectingMultiple {
-                    Button {
-                        viewModel.closeTab(tab.id)
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 18))
-                            .foregroundColor(palette.secondaryText)
-                            .frame(width: 34, height: 34)
-                            .contentShape(Rectangle())
+                    HStack(spacing: 0) {
+                        Menu {
+                            if let firstSameMode = displayedTabs.first, firstSameMode.id != tab.id {
+                                Button {
+                                    viewModel.moveTab(tab.id, before: firstSameMode.id)
+                                } label: {
+                                    Label("Mover al principio", systemImage: "arrow.up.to.line")
+                                }
+                            }
+                            if viewModel.tabs.count > 1 {
+                                Button {
+                                    viewModel.closeOtherTabs(keeping: tab.id)
+                                } label: {
+                                    Label("Cerrar otras pestañas", systemImage: "xmark.square")
+                                }
+                            }
+                            Button(role: .destructive) {
+                                viewModel.closeTab(tab.id)
+                            } label: {
+                                Label("Cerrar pestaña", systemImage: "trash")
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .font(.system(size: 16))
+                                .foregroundColor(palette.secondaryText)
+                                .frame(width: NovaMetrics.minTouchTarget, height: NovaMetrics.minTouchTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Opciones de \(tab.title)")
+
+                        Button {
+                            viewModel.closeTab(tab.id)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 18))
+                                .foregroundColor(palette.secondaryText)
+                                .frame(width: NovaMetrics.minTouchTarget, height: NovaMetrics.minTouchTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Cerrar \(tab.title)")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Cerrar \(tab.title)")
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.leading, 10)
+            .padding(.trailing, 2)
+            .padding(.vertical, 2)
             .background(palette.chromeBackground)
 
             Divider()
 
             // Visual Preview (4:3 Card)
-            ZStack(alignment: .bottomLeading) {
-                if let snapshot = snapshot, !tab.isStartPage {
-                    Image(uiImage: snapshot)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
+            Button {
+                handleCardTap(tab)
+            } label: {
+                ZStack(alignment: .bottomLeading) {
+                    if let snapshot = snapshot, !tab.isStartPage {
+                        Image(uiImage: snapshot)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .frame(height: 146)
+                            .frame(maxWidth: .infinity)
+                            .clipped()
+                    } else {
+                        VStack(spacing: 8) {
+                            Image(systemName: tab.isIncognito ? "eye.slash.fill" : (tab.isStartPage ? "sparkles" : "globe"))
+                                .font(.system(size: 26))
+                                .foregroundColor(accentColor.opacity(0.85))
+                            Text(tab.currentHost ?? "Página de inicio NOVA")
+                                .font(.system(size: 12))
+                                .foregroundColor(palette.secondaryText)
+                                .lineLimit(1)
+                                .padding(.horizontal, 12)
+                        }
                         .frame(height: 146)
                         .frame(maxWidth: .infinity)
-                        .clipped()
-                } else {
-                    VStack(spacing: 8) {
-                        Image(systemName: tab.isIncognito ? "eye.slash.fill" : (tab.isStartPage ? "sparkles" : "globe"))
-                            .font(.system(size: 26))
-                            .foregroundColor(accentColor.opacity(0.85))
-                        Text(tab.currentHost ?? "Página de inicio NOVA")
-                            .font(.system(size: 12))
-                            .foregroundColor(palette.secondaryText)
-                            .lineLimit(1)
-                            .padding(.horizontal, 12)
+                        .background(palette.subtleFill)
                     }
-                    .frame(height: 146)
-                    .frame(maxWidth: .infinity)
-                    .background(palette.subtleFill)
-                }
 
-                HStack(spacing: 6) {
-                    if tab.isDesktopMode {
-                        Text("Escritorio")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.black.opacity(0.68))
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    HStack(spacing: 6) {
+                        if tab.isDesktopMode {
+                            Text("Escritorio")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.black.opacity(0.68))
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        Spacer()
+                        if isActive {
+                            Text("Activa")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(accentColor)
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
                     }
-                    Spacer()
-                    if isActive {
-                        Text("Activa")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(accentColor)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    }
+                    .padding(8)
                 }
-                .padding(8)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .onDrag {
+                draggedTabID = tab.id
+                return NSItemProvider(object: tab.id.uuidString as NSString)
             }
         }
         .background(palette.elevatedSurface)
@@ -346,40 +407,6 @@ struct TabSwitcherView: View {
                 .stroke((isSelected || isActive) ? accentColor : palette.border, lineWidth: (isSelected || isActive) ? 2 : 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: NovaMetrics.cardCornerRadius, style: .continuous))
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if isSelectingMultiple {
-                if isSelected {
-                    selectedTabIDs.remove(tab.id)
-                } else {
-                    selectedTabIDs.insert(tab.id)
-                }
-            } else {
-                viewModel.selectTab(tab.id)
-                presentationMode.wrappedValue.dismiss()
-            }
-        }
-        .contextMenu {
-            if let firstSameMode = displayedTabs.first, firstSameMode.id != tab.id {
-                Button {
-                    viewModel.moveTab(tab.id, before: firstSameMode.id)
-                } label: {
-                    Label("Mover al principio", systemImage: "arrow.up.to.line")
-                }
-            }
-            if viewModel.tabs.count > 1 {
-                Button {
-                    viewModel.closeOtherTabs(keeping: tab.id)
-                } label: {
-                    Label("Cerrar otras pestañas", systemImage: "xmark.square")
-                }
-            }
-            Button(role: .destructive) {
-                viewModel.closeTab(tab.id)
-            } label: {
-                Label("Cerrar pestaña", systemImage: "trash")
-            }
-        }
     }
 
     @ViewBuilder

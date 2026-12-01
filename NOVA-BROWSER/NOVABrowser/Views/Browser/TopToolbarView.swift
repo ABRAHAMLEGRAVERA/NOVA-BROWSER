@@ -100,20 +100,22 @@ struct TopToolbarView: View {
                     Button {
                         viewModel.showSiteInfoPopover.toggle()
                     } label: {
+                        let isSecure = url.scheme?.lowercased() == "https"
                         HStack(spacing: 4) {
-                            Image(systemName: url.scheme == "https" ? "lock.fill" : "exclamationmark.triangle.fill")
+                            Image(systemName: isSecure ? "lock.fill" : "exclamationmark.triangle.fill")
                                 .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(url.scheme == "https" ? palette.shieldActive : palette.shieldPaused)
+                                .foregroundColor(isSecure ? palette.shieldActive : palette.shieldPaused)
 
-                            if url.scheme != "https" && !isNarrowSplit {
+                            if !isSecure {
                                 Text("No seguro")
-                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .font(.system(size: isNarrowSplit ? 10 : 10.5, weight: .semibold))
                                     .foregroundColor(palette.shieldPaused)
+                                    .lineLimit(1)
                             }
                         }
-                        .padding(.horizontal, url.scheme != "https" ? 6 : 3)
+                        .padding(.horizontal, !isSecure ? 6 : 3)
                         .padding(.vertical, 3)
-                        .background(url.scheme != "https" ? palette.shieldPaused.opacity(0.14) : Color.clear)
+                        .background(!isSecure ? palette.shieldPaused.opacity(0.14) : Color.clear)
                         .clipShape(Capsule())
                         .frame(minHeight: 28)
                         .contentShape(Rectangle())
@@ -255,6 +257,17 @@ struct TopToolbarView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Mostrar todas las pestañas (\(viewModel.tabs.count))")
+
+                // One-tap New Normal Tab button immediately beside [ N ]
+                ToolbarIconButton(
+                    systemName: "plus",
+                    accessibilityLabel: "Nueva pestaña",
+                    isEnabled: true,
+                    width: buttonHitWidth,
+                    palette: palette
+                ) {
+                    viewModel.createNewTab(isIncognito: false)
+                }
 
                 // Safari-style overflow Menu
                 Menu {
@@ -408,8 +421,11 @@ struct TopToolbarView: View {
     }
 
     private var translateMenuButton: some View {
-        Menu {
-            if viewModel.activeTab.isPageTranslated {
+        let isTranslating = viewModel.activeTab.isTranslating
+        let isTranslated = viewModel.activeTab.isPageTranslated
+
+        return Menu {
+            if isTranslated {
                 Button {
                     viewModel.restoreOriginalPage()
                 } label: {
@@ -430,20 +446,20 @@ struct TopToolbarView: View {
                 }
             }
         } label: {
-            Group {
-                if viewModel.activeTab.isTranslating {
-                    ProgressView()
-                        .scaleEffect(0.7)
-                } else {
-                    Image(systemName: viewModel.activeTab.isPageTranslated ? "character.bubble.fill" : "character.bubble")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(viewModel.activeTab.isPageTranslated ? palette.accent : palette.primaryText.opacity(0.88))
-                }
+            ZStack {
+                Image(systemName: isTranslated ? "character.bubble.fill" : "character.bubble")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(isTranslated ? palette.accent : palette.primaryText.opacity(0.88))
+                    .opacity(isTranslating ? 0 : 1)
+
+                ProgressView()
+                    .scaleEffect(0.7)
+                    .opacity(isTranslating ? 1 : 0)
             }
             .frame(width: buttonHitWidth, height: NovaMetrics.minTouchTarget)
             .contentShape(Rectangle())
         }
-        .accessibilityLabel("Traducir página")
+        .accessibilityLabel(isTranslating ? "Traduciendo página" : "Traducir página")
     }
 
     private var downloadsButton: some View {

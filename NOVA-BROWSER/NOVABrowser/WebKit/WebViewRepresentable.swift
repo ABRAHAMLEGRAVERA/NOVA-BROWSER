@@ -2,6 +2,147 @@ import SwiftUI
 import UIKit
 import WebKit
 
+private final class OnceBox<Value> {
+    private let lock = NSLock()
+    private var completed = false
+    private let handler: (Value) -> Void
+
+    init(_ handler: @escaping (Value) -> Void) {
+        self.handler = handler
+    }
+
+    func complete(with value: Value) {
+        lock.lock()
+        let shouldRun = !completed
+        completed = true
+        lock.unlock()
+        if shouldRun {
+            handler(value)
+        }
+    }
+}
+
+private enum UIWindowScenePresenter {
+    static func topMostViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let root = scenes.first(where: { $0.activationState == .foregroundActive })?.windows.first(where: { $0.isKeyWindow })?.rootViewController
+            ?? scenes.first?.windows.first?.rootViewController
+        var current = root
+        while let presented = current?.presentedViewController, !presented.isBeingDismissed {
+            current = presented
+        }
+        return current
+    }
+
+    static func canPresent(from vc: UIViewController) -> Bool {
+        !vc.isBeingDismissed
+            && !vc.isBeingPresented
+            && vc.viewIfLoaded?.window != nil
+            && vc.presentedViewController == nil
+    }
+
+    static func runOnMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    static func presentJavaScriptAlert(
+        title: String,
+        message: String,
+        completion: @escaping () -> Void
+    ) {
+        let once = OnceBox<Void> { _ in completion() }
+        runOnMain {
+            guard let presenter = topMostViewController(), canPresent(from: presenter) else {
+                once.complete(with: ())
+                return
+            }
+            let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Aceptar", style: .default) { _ in
+                once.complete(with: ())
+            })
+            presenter.present(alert, animated: true)
+        }
+    }
+
+    static func presentJavaScriptConfirm(
+        title: String,
+        message: String,
+        completion: @escaping (Bool) -> Void
+    ) {
+        let once = OnceBox<Bool>(completion)
+        runOnMain {
+            guard let presenter = topMostViewController(), canPresent(from: presenter) else {
+                once.complete(with: false)
+                return
+            }
+            let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in
+                once.complete(with: false)
+            })
+            alert.addAction(UIAlertAction(title: "Aceptar", style: .default) { _ in
+                once.complete(with: true)
+            })
+            presenter.present(alert, animated: true)
+        }
+    }
+
+    static func presentJavaScriptPrompt(
+        title: String,
+        prompt: String,
+        defaultText: String?,
+        completion: @escaping (String?) -> Void
+    ) {
+        let once = OnceBox<String?>(completion)
+        runOnMain {
+            guard let presenter = topMostViewController(), canPresent(from: presenter) else {
+                once.complete(with: nil)
+                return
+            }
+            let alert = UIAlertController(title: title, message: prompt, preferredStyle: .alert)
+            alert.addTextField { textField in
+                textField.text = defaultText
+            }
+            alert.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in
+                once.complete(with: nil)
+            })
+            alert.addAction(UIAlertAction(title: "Aceptar", style: .default) { _ in
+                once.complete(with: alert.textFields?.first?.text)
+            })
+            presenter.present(alert, animated: true)
+        }
+    }
+
+    static func presentMediaPermissionAlert(
+        host: String,
+        mediaName: String,
+        decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        let once = OnceBox<WKPermissionDecision>(decisionHandler)
+        runOnMain {
+            guard let presenter = topMostViewController(), canPresent(from: presenter) else {
+                once.complete(with: .deny)
+                return
+            }
+            let alert = UIAlertController(
+                title: "Permiso multimedia",
+                message: "\(host) solicita acceso a \(mediaName).",
+                preferredStyle: .alert
+            )
+            alert.addAction(UIAlertAction(title: "No permitir", style: .cancel) { _ in
+                once.complete(with: .deny)
+            })
+            alert.addAction(UIAlertAction(title: "Permitir", style: .default) { _ in
+                once.complete(with: .grant)
+            })
+            presenter.present(alert, animated: true)
+        }
+    }
+}
+
 final class WebViewHostContainer: UIView {
     weak var currentWebView: WKWebView?
 
@@ -53,6 +194,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     private var upgradedHTTPSURLs: Set<String> = []
     private var httpFallbackHosts: Set<String> = []
     private var blankCheckToken: UUID?
+    private var pendingPopupDelegates: [ObjectIdentifier: PopupWebViewDelegate] = [:]
 
     init(tabID: UUID, viewModel: BrowserViewModel, adBlockFilter: AdBlockQuickFilter) {
         self.tabID = tabID
@@ -78,6 +220,13 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         return val
     }
 
+    func allowHTTPFallback(forHost host: String) {
+        let clean = URLResolver.normalizeDomainString(host)
+        if !clean.isEmpty {
+            httpFallbackHosts.insert(clean)
+        }
+    }
+
     func attachObservers(to webView: WKWebView) {
         invalidateObservers()
         let currentTabID = self.tabID
@@ -89,10 +238,17 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             }
         }
 
-        urlObservation = webView.observe(\.url, options: [.new]) { [weak self] _, change in
+        urlObservation = webView.observe(\.url, options: [.new]) { [weak self, weak webView] _, change in
             let url = change.newValue ?? nil
+            let canBack = webView?.canGoBack
+            let canFwd = webView?.canGoForward
             Task { @MainActor in
-                self?.viewModel?.handleWebViewURLChange(tabID: currentTabID, url: url)
+                self?.viewModel?.handleWebViewURLChange(
+                    tabID: currentTabID,
+                    url: url,
+                    canGoBack: canBack,
+                    canGoForward: canFwd
+                )
             }
         }
 
@@ -103,30 +259,38 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             }
         }
 
-        loadingObservation = webView.observe(\.isLoading, options: [.new]) { [weak self] _, change in
+        loadingObservation = webView.observe(\.isLoading, options: [.new]) { [weak self, weak webView] _, change in
             let isLoading = change.newValue ?? false
+            let canBack = webView?.canGoBack
+            let canFwd = webView?.canGoForward
             Task { @MainActor in
                 self?.viewModel?.handleWebViewLoading(tabID: currentTabID, isLoading: isLoading)
+                if let canBack = canBack, let canFwd = canFwd {
+                    self?.viewModel?.handleWebViewHistoryFlags(tabID: currentTabID, canGoBack: canBack, canGoForward: canFwd)
+                }
             }
         }
 
-        canGoBackObservation = webView.observe(\.canGoBack, options: [.new]) { [weak self] view, change in
+        canGoBackObservation = webView.observe(\.canGoBack, options: [.new]) { [weak self, weak webView] _, change in
             let canBack = change.newValue ?? false
+            let canFwd = webView?.canGoForward ?? false
             Task { @MainActor in
-                self?.viewModel?.handleWebViewHistoryFlags(tabID: currentTabID, canGoBack: canBack, canGoForward: view.canGoForward)
+                self?.viewModel?.handleWebViewHistoryFlags(tabID: currentTabID, canGoBack: canBack, canGoForward: canFwd)
             }
         }
 
-        canGoForwardObservation = webView.observe(\.canGoForward, options: [.new]) { [weak self] view, change in
+        canGoForwardObservation = webView.observe(\.canGoForward, options: [.new]) { [weak self, weak webView] _, change in
             let canFwd = change.newValue ?? false
+            let canBack = webView?.canGoBack ?? false
             Task { @MainActor in
-                self?.viewModel?.handleWebViewHistoryFlags(tabID: currentTabID, canGoBack: view.canGoBack, canGoForward: canFwd)
+                self?.viewModel?.handleWebViewHistoryFlags(tabID: currentTabID, canGoBack: canBack, canGoForward: canFwd)
             }
         }
     }
 
     func invalidateObservers() {
         blankCheckToken = nil
+        pendingPopupDelegates.removeAll()
         titleObservation?.invalidate()
         urlObservation?.invalidate()
         progressObservation?.invalidate()
@@ -248,9 +412,9 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         if isMainFrame,
            navigationAction.navigationType != .backForward,
            url.scheme?.lowercased() == "http",
-           let host = url.host?.lowercased(),
-           !httpFallbackHosts.contains(host),
-           !Self.isLocalOrIPHost(host),
+           let rawHost = url.host?.lowercased(),
+           !httpFallbackHosts.contains(URLResolver.normalizeDomainString(rawHost)),
+           !Self.isLocalOrIPHost(rawHost),
            adBlockFilter.shouldUpgradeHTTPToHTTPS(),
            var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
             comps.scheme = "https"
@@ -376,6 +540,7 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        crashRecoveryTimestamps.removeAll()
         let currentTabID = self.tabID
         let title = webView.title
         let url = webView.url
@@ -426,14 +591,19 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        if let failingURLString = (error as NSError).userInfo[NSURLErrorFailingURLStringErrorKey] as? String,
+        let nsError = error as NSError
+        if let failingURLString = nsError.userInfo[NSURLErrorFailingURLStringErrorKey] as? String,
            upgradedHTTPSURLs.remove(failingURLString) != nil,
+           HTTPSUpgradePolicy.disposition(for: nsError) == .offerUnencryptedFallback,
            var comps = URLComponents(string: failingURLString),
-           let host = comps.host?.lowercased() {
-            httpFallbackHosts.insert(host)
+           comps.host != nil {
             comps.scheme = "http"
             if let httpURL = comps.url {
-                webView.load(URLRequest(url: httpURL))
+                let currentTabID = self.tabID
+                let httpString = httpURL.absoluteString
+                Task { @MainActor in
+                    self.viewModel?.handleHTTPSUpgradeUnavailable(tabID: currentTabID, unencryptedURLString: httpString)
+                }
                 return
             }
         }
@@ -446,24 +616,27 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         let now = Date()
-        crashRecoveryTimestamps = crashRecoveryTimestamps.filter { now.timeIntervalSince($0) < 15.0 }
-        if crashRecoveryTimestamps.count >= 2 {
+        crashRecoveryTimestamps = crashRecoveryTimestamps.filter { now.timeIntervalSince($0) < 25.0 }
+        if !crashRecoveryTimestamps.isEmpty {
             let currentTabID = self.tabID
             let failing = webView.url?.absoluteString
             Task { @MainActor in
                 self.viewModel?.handleDidFailNavigation(
                     tabID: currentTabID,
-                    message: "Esta página superó la memoria disponible del iPad y se detuvo.",
+                    message: "Esta página se detuvo por memoria limitada o incompatibilidad de WebKit. Puedes reintentar, volver atrás o abrirla en Safari.",
                     failedURLString: failing
                 )
             }
             return
         }
         crashRecoveryTimestamps.append(now)
-        if let currentURL = webView.url, currentURL.absoluteString != "about:blank" {
-            webView.load(URLRequest(url: currentURL))
-        } else {
+        if webView.url != nil {
             webView.reload()
+        } else {
+            let currentTabID = self.tabID
+            Task { @MainActor in
+                self.viewModel?.reloadCurrentTabFallback(tabID: currentTabID)
+            }
         }
     }
 
@@ -501,18 +674,23 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
             return nil
         }
 
-        // Standard new-window links outside auth providers open cleanly as a linked tab
+        // Standard new-window links outside strict login providers open cleanly as a linked tab
         if navigationAction.navigationType == .linkActivated,
            let url = targetURL,
            let host = url.host,
-           !BrowserIdentity.isAuthenticationHost(host) {
+           !BrowserIdentity.isLoginHost(host) {
             Task { @MainActor in
                 self.viewModel?.openLinkInNewTab(url: url, inheritIncognitoFrom: currentTabID)
             }
             return nil
         }
 
-        // Create a real linked WKWebView preserving window.opener, postMessage(), about:blank initialization, and window.close()
+        guard self.viewModel != nil else {
+            return nil
+        }
+
+        // Create a real linked WKWebView preserving window.opener, postMessage(), about:blank initialization, and window.close().
+        // Delegates are attached and retained synchronously before returning so no early navigation events are missed.
         let popupWebView = WKWebView(frame: .zero, configuration: configuration)
         popupWebView.customUserAgent = webView.customUserAgent
         popupWebView.allowsBackForwardNavigationGestures = true
@@ -520,9 +698,22 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         popupWebView.isOpaque = true
         popupWebView.backgroundColor = .systemBackground
 
-        Task { @MainActor in
-            self.viewModel?.presentPopupSession(
+        let popupDelegate = PopupWebViewDelegate(
+            webView: popupWebView,
+            parentTabID: currentTabID,
+            viewModel: self.viewModel,
+            adBlockFilter: adBlockFilter
+        )
+        let delegateKey = ObjectIdentifier(popupDelegate)
+        pendingPopupDelegates[delegateKey] = popupDelegate
+        popupWebView.navigationDelegate = popupDelegate
+        popupWebView.uiDelegate = popupDelegate
+
+        Task { @MainActor [weak self] in
+            self?.pendingPopupDelegates.removeValue(forKey: delegateKey)
+            self?.viewModel?.presentPopupSession(
                 webView: popupWebView,
+                delegate: popupDelegate,
                 initialURL: targetURL,
                 parentTabID: currentTabID
             )
@@ -545,18 +736,11 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         @unknown default: mediaName = "cámara/micrófono"
         }
 
-        guard let presenter = topMostViewController() else {
-            decisionHandler(.deny)
-            return
-        }
-        let alert = UIAlertController(
-            title: "Permiso multimedia",
-            message: "\(origin.host) solicita acceso a \(mediaName).",
-            preferredStyle: .alert
+        UIWindowScenePresenter.presentMediaPermissionAlert(
+            host: origin.host,
+            mediaName: mediaName,
+            decisionHandler: decisionHandler
         )
-        alert.addAction(UIAlertAction(title: "No permitir", style: .cancel) { _ in decisionHandler(.deny) })
-        alert.addAction(UIAlertAction(title: "Permitir", style: .default) { _ in decisionHandler(.grant) })
-        presenter.present(alert, animated: true)
     }
 
     func webView(
@@ -565,9 +749,11 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping () -> Void
     ) {
-        presentAlert(title: frame.request.url?.host ?? "NOVA Browser", message: message, style: .alert) {
-            completionHandler()
-        }
+        UIWindowScenePresenter.presentJavaScriptAlert(
+            title: frame.request.url?.host ?? "NOVA Browser",
+            message: message,
+            completion: completionHandler
+        )
     }
 
     func webView(
@@ -576,14 +762,11 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping (Bool) -> Void
     ) {
-        guard let presenter = topMostViewController() else {
-            completionHandler(false)
-            return
-        }
-        let alert = UIAlertController(title: frame.request.url?.host ?? "Confirmar", message: message, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in completionHandler(false) })
-        alert.addAction(UIAlertAction(title: "Aceptar", style: .default) { _ in completionHandler(true) })
-        presenter.present(alert, animated: true)
+        UIWindowScenePresenter.presentJavaScriptConfirm(
+            title: frame.request.url?.host ?? "Confirmar",
+            message: message,
+            completion: completionHandler
+        )
     }
 
     func webView(
@@ -593,89 +776,161 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         initiatedByFrame frame: WKFrameInfo,
         completionHandler: @escaping (String?) -> Void
     ) {
-        guard let presenter = topMostViewController() else {
-            completionHandler(nil)
-            return
-        }
-        let alert = UIAlertController(title: frame.request.url?.host ?? "Entrada", message: prompt, preferredStyle: .alert)
-        alert.addTextField { textField in
-            textField.text = defaultText
-        }
-        alert.addAction(UIAlertAction(title: "Cancelar", style: .cancel) { _ in completionHandler(nil) })
-        alert.addAction(UIAlertAction(title: "Aceptar", style: .default) { _ in
-            completionHandler(alert.textFields?.first?.text)
-        })
-        presenter.present(alert, animated: true)
-    }
-
-    private func presentAlert(title: String, message: String, style: UIAlertController.Style, completion: @escaping () -> Void) {
-        guard let presenter = topMostViewController() else {
-            completion()
-            return
-        }
-        let alert = UIAlertController(title: title, message: message, preferredStyle: style)
-        alert.addAction(UIAlertAction(title: "Aceptar", style: .default) { _ in completion() })
-        presenter.present(alert, animated: true)
-    }
-
-    private func topMostViewController() -> UIViewController? {
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let root = scenes.first(where: { $0.activationState == .foregroundActive })?.windows.first(where: { $0.isKeyWindow })?.rootViewController
-            ?? scenes.first?.windows.first?.rootViewController
-        var current = root
-        while let presented = current?.presentedViewController {
-            current = presented
-        }
-        return current
+        UIWindowScenePresenter.presentJavaScriptPrompt(
+            title: frame.request.url?.host ?? "Entrada",
+            prompt: prompt,
+            defaultText: defaultText,
+            completion: completionHandler
+        )
     }
 }
 
 final class PopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
     private weak var session: WebPopupSession?
     private weak var viewModel: BrowserViewModel?
+    private let adBlockFilter: AdBlockQuickFilter
+    private let parentTabID: UUID
     private var titleObs: NSKeyValueObservation?
     private var urlObs: NSKeyValueObservation?
     private var loadingObs: NSKeyValueObservation?
+    private var hasCommittedContent: Bool = false
+    private var crashTimestamps: [Date] = []
 
-    init(session: WebPopupSession, viewModel: BrowserViewModel) {
-        self.session = session
+    init(
+        webView: WKWebView,
+        parentTabID: UUID,
+        viewModel: BrowserViewModel?,
+        adBlockFilter: AdBlockQuickFilter
+    ) {
+        self.parentTabID = parentTabID
         self.viewModel = viewModel
+        self.adBlockFilter = adBlockFilter
         super.init()
-        let wv = session.webView
-        titleObs = wv.observe(\.title, options: [.initial, .new]) { [weak session] _, change in
+
+        titleObs = webView.observe(\.title, options: [.initial, .new]) { [weak self] _, change in
             let t = (change.newValue ?? nil)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 if let t = t, !t.isEmpty {
-                    session?.title = t
+                    self?.session?.title = t
                 }
             }
         }
-        urlObs = wv.observe(\.url, options: [.initial, .new]) { [weak session] _, change in
+        urlObs = webView.observe(\.url, options: [.initial, .new]) { [weak self] _, change in
             let abs = change.newValue??.absoluteString
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 if let abs = abs, abs != "about:blank" {
-                    session?.urlString = abs
+                    self?.session?.urlString = abs
                 }
             }
         }
-        loadingObs = wv.observe(\.isLoading, options: [.initial, .new]) { [weak session] _, change in
+        loadingObs = webView.observe(\.isLoading, options: [.initial, .new]) { [weak self] _, change in
             let loading = change.newValue ?? false
-            Task { @MainActor in
-                session?.isLoading = loading
+            Task { @MainActor [weak self] in
+                self?.session?.isLoading = loading
             }
         }
     }
 
-    deinit {
+    @MainActor
+    func attachSession(_ session: WebPopupSession) {
+        self.session = session
+    }
+
+    func invalidateObservers() {
         titleObs?.invalidate()
         urlObs?.invalidate()
         loadingObs?.invalidate()
+        titleObs = nil
+        urlObs = nil
+        loadingObs = nil
+    }
+
+    deinit {
+        invalidateObservers()
     }
 
     func webViewDidClose(_ webView: WKWebView) {
         Task { @MainActor in
             self.viewModel?.closePopupSession()
         }
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        hasCommittedContent = true
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        crashTimestamps.removeAll()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        handlePopupLoadError(error, webView: webView)
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        handlePopupLoadError(error, webView: webView)
+    }
+
+    private func handlePopupLoadError(_ error: Error, webView: WKWebView) {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return
+        }
+        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
+            return
+        }
+        let failingURL = (nsError.userInfo[NSURLErrorFailingURLStringErrorKey] as? String).flatMap(URL.init(string:)) ?? webView.url
+        if BrowserIdentity.looksLikeEmbeddedSignInRejection(failingURL) {
+            Task { @MainActor in
+                self.viewModel?.queueSystemBrowserSignInAfterPopupDismiss(for: failingURL)
+                self.viewModel?.closePopupSession()
+            }
+            return
+        }
+        let message = error.localizedDescription
+        Task { @MainActor in
+            self.viewModel?.showToast(message)
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        let targetURL = navigationAction.request.url
+        let sourceHost = webView.url?.host
+        let tabID = self.parentTabID
+
+        if adBlockFilter.shouldBlockPopupURL(targetURL, sourceHost: sourceHost) {
+            Task { @MainActor in
+                self.viewModel?.recordBlockedItems(tabID: tabID, count: 1)
+            }
+            return nil
+        }
+
+        if BrowserIdentity.looksLikeEmbeddedSignInRejection(targetURL) {
+            Task { @MainActor in
+                self.viewModel?.queueSystemBrowserSignInAfterPopupDismiss(for: targetURL)
+                self.viewModel?.closePopupSession()
+            }
+            return nil
+        }
+
+        if let url = targetURL, URLResolver.isWebScheme(url) {
+            if navigationAction.navigationType == .linkActivated,
+               let host = url.host,
+               !BrowserIdentity.isAuthenticationHost(host) {
+                Task { @MainActor in
+                    self.viewModel?.closePopupSession()
+                    self.viewModel?.openLinkInNewTab(url: url, inheritIncognitoFrom: tabID)
+                }
+            } else {
+                webView.load(navigationAction.request)
+            }
+        }
+        return nil
     }
 
     func webView(
@@ -696,10 +951,14 @@ final class PopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
         if BrowserIdentity.looksLikeEmbeddedSignInRejection(url) {
             Task { @MainActor in
-                self.viewModel?.offerSystemBrowserSignIn(for: url, tabID: self.session?.parentTabID)
+                self.viewModel?.queueSystemBrowserSignInAfterPopupDismiss(for: url)
                 self.viewModel?.closePopupSession()
             }
             decisionHandler(.cancel)
+            return
+        }
+        if navigationAction.shouldPerformDownload {
+            decisionHandler(.download)
             return
         }
         decisionHandler(.allow)
@@ -716,13 +975,117 @@ final class PopupWebViewDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
            BrowserIdentity.looksLikeEmbeddedSignInRejection(navigationResponse.response.url) {
             let targetURL = navigationResponse.response.url ?? webView.url
             Task { @MainActor in
-                self.viewModel?.offerSystemBrowserSignIn(for: targetURL, tabID: self.session?.parentTabID)
+                self.viewModel?.queueSystemBrowserSignInAfterPopupDismiss(for: targetURL)
                 self.viewModel?.closePopupSession()
             }
             decisionHandler(.cancel)
             return
         }
+
+        let mime = (navigationResponse.response.mimeType ?? "").lowercased()
+        let ext = navigationResponse.response.url?.pathExtension.lowercased() ?? ""
+        let isStreamingMediaManifest = mime.contains("mpegurl")
+            || mime.contains("dash+xml")
+            || ext == "m3u8"
+            || ext == "mpd"
+            || ext == "vtt"
+
+        if isStreamingMediaManifest {
+            decisionHandler(.allow)
+            return
+        }
+
+        if let http = navigationResponse.response as? HTTPURLResponse {
+            let disposition = (http.allHeaderFields["Content-Disposition"] as? String)?.lowercased() ?? ""
+            if disposition.contains("attachment") {
+                decisionHandler(.download)
+                return
+            }
+        }
+
+        if navigationResponse.isForMainFrame && !navigationResponse.canShowMIMEType {
+            decisionHandler(.download)
+            return
+        }
+
         decisionHandler(.allow)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        let url = navigationAction.request.url
+        let shouldClosePopup = !hasCommittedContent
+        Task { @MainActor in
+            self.viewModel?.handleStartedWKDownload(download, url: url, webView: webView, tabID: nil)
+            if shouldClosePopup {
+                self.viewModel?.closePopupSession()
+            }
+        }
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        let url = navigationResponse.response.url
+        let shouldClosePopup = !hasCommittedContent
+        Task { @MainActor in
+            self.viewModel?.handleStartedWKDownload(download, url: url, webView: webView, tabID: nil)
+            if shouldClosePopup {
+                self.viewModel?.closePopupSession()
+            }
+        }
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let now = Date()
+        crashTimestamps = crashTimestamps.filter { now.timeIntervalSince($0) < 15.0 }
+        if crashTimestamps.isEmpty && webView.url != nil {
+            crashTimestamps.append(now)
+            webView.reload()
+        } else {
+            Task { @MainActor in
+                self.viewModel?.closePopupSession()
+                self.viewModel?.showToast("La ventana emergente superó la memoria disponible del iPad")
+            }
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptAlertPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping () -> Void
+    ) {
+        UIWindowScenePresenter.presentJavaScriptAlert(
+            title: frame.request.url?.host ?? "NOVA Browser",
+            message: message,
+            completion: completionHandler
+        )
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptConfirmPanelWithMessage message: String,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        UIWindowScenePresenter.presentJavaScriptConfirm(
+            title: frame.request.url?.host ?? "Confirmar",
+            message: message,
+            completion: completionHandler
+        )
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        runJavaScriptTextInputPanelWithPrompt prompt: String,
+        defaultText: String?,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping (String?) -> Void
+    ) {
+        UIWindowScenePresenter.presentJavaScriptPrompt(
+            title: frame.request.url?.host ?? "Entrada",
+            prompt: prompt,
+            defaultText: defaultText,
+            completion: completionHandler
+        )
     }
 }
 
@@ -738,7 +1101,11 @@ struct WebViewRepresentable: UIViewRepresentable {
         let runtime = viewModel.ensureRuntime(for: tab)
         uiView.display(webView: runtime.webView)
 
-        if !runtime.hasLoadedInitialURL, let url = tab.currentURL {
+        if !runtime.hasLoadedInitialURL,
+           !runtime.didRestoreInteractionState,
+           runtime.webView.url == nil,
+           runtime.webView.backForwardList.currentItem == nil,
+           let url = tab.currentURL {
             runtime.hasLoadedInitialURL = true
             var request = URLRequest(url: url)
             request.cachePolicy = .useProtocolCachePolicy

@@ -5,11 +5,23 @@ struct TranslationTextNode: Codable {
     let text: String
 }
 
+enum TranslationOutcome: Equatable {
+    case translated([Int: String])
+    case noTranslatableText
+    case cancelled
+    case failed(String)
+}
+
 enum PageTranslatorService {
+    static let maxNodesPerTranslation = 600
+    static let defaultMaxCharsPerBatch = 1000
+    static let defaultMaxItemsPerBatch = 20
+
     private static let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 16
-        config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForRequest = 12
+        config.timeoutIntervalForResource = 24
+        config.httpMaximumConnectionsPerHost = 4
         config.allowsExpensiveNetworkAccess = true
         config.allowsConstrainedNetworkAccess = true
         return URLSession(configuration: config)
@@ -190,18 +202,47 @@ enum PageTranslatorService {
         return englishToSpanishCatalog[normalized]
     }
 
+    static func buildTranslateRequestURL(for joinedText: String, targetLanguageCode: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "translate.googleapis.com"
+        components.path = "/translate_a/single"
+        components.queryItems = [
+            URLQueryItem(name: "client", value: "gtx"),
+            URLQueryItem(name: "sl", value: "auto"),
+            URLQueryItem(name: "tl", value: targetLanguageCode),
+            URLQueryItem(name: "dt", value: "t"),
+            URLQueryItem(name: "q", value: joinedText)
+        ]
+        return components.url
+    }
+
     static func translateNodes(
         _ nodes: [TranslationTextNode],
         targetLanguageCode: String
     ) async -> [Int: String] {
-        guard !nodes.isEmpty else { return [:] }
+        switch await translateNodesOutcome(nodes, targetLanguageCode: targetLanguageCode) {
+        case .translated(let map):
+            return map
+        case .noTranslatableText, .cancelled, .failed:
+            return [:]
+        }
+    }
 
+    static func translateNodesOutcome(
+        _ nodes: [TranslationTextNode],
+        targetLanguageCode: String
+    ) async -> TranslationOutcome {
+        guard !nodes.isEmpty else { return .noTranslatableText }
+        if Task.isCancelled { return .cancelled }
+
+        let boundedNodes = Array(nodes.prefix(maxNodesPerTranslation))
         var results: [Int: String] = [:]
         var uniqueTexts: [String] = []
         var textToNodeIDs: [String: [Int]] = [:]
 
-        for node in nodes {
-            let trimmed = node.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for node in boundedNodes {
+            let trimmed = String(node.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(800))
             guard !trimmed.isEmpty else { continue }
 
             if let instant = lookupLocalCatalog(trimmed, targetLanguageCode: targetLanguageCode) {
@@ -217,38 +258,50 @@ enum PageTranslatorService {
             }
         }
 
-        guard !uniqueTexts.isEmpty else {
-            return results
+        if uniqueTexts.isEmpty {
+            return results.isEmpty ? .noTranslatableText : .translated(results)
         }
 
         let uniqueNodes = uniqueTexts.enumerated().map { TranslationTextNode(id: $0.offset, text: $0.element) }
-        let chunks = makeBatches(from: uniqueNodes, maxCharsPerBatch: 1800, maxItemsPerBatch: 30)
+        let chunks = makeBatches(
+            from: uniqueNodes,
+            maxCharsPerBatch: defaultMaxCharsPerBatch,
+            maxItemsPerBatch: defaultMaxItemsPerBatch
+        )
         var uniqueTranslations: [Int: String] = [:]
+        var sawNetworkFailure = false
 
-        // Process batches with bounded concurrency (max 4 in flight)
+        // Process batches with bounded concurrency (max 3 in flight for 2 GB RAM stability)
         var index = 0
         while index < chunks.count {
-            let end = min(index + 4, chunks.count)
+            if Task.isCancelled { return .cancelled }
+            let end = min(index + 3, chunks.count)
             let slice = Array(chunks[index..<end])
-            await withTaskGroup(of: [Int: String].self) { group in
+            await withTaskGroup(of: (map: [Int: String], failed: Bool).self) { group in
                 for batch in slice {
                     group.addTask {
-                        var translated = await translateBatch(batch, targetLanguageCode: targetLanguageCode)
-                        if translated.isEmpty {
-                            try? await Task.sleep(nanoseconds: 280_000_000)
-                            translated = await translateBatch(batch, targetLanguageCode: targetLanguageCode)
+                        if Task.isCancelled { return ([:], false) }
+                        var attempt = await translateBatch(batch, targetLanguageCode: targetLanguageCode)
+                        if attempt.map.isEmpty && !Task.isCancelled {
+                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            if !Task.isCancelled {
+                                attempt = await translateBatch(batch, targetLanguageCode: targetLanguageCode)
+                            }
                         }
-                        return translated
+                        return attempt
                     }
                 }
                 for await partial in group {
-                    for (k, v) in partial {
+                    if partial.failed { sawNetworkFailure = true }
+                    for (k, v) in partial.map {
                         uniqueTranslations[k] = v
                     }
                 }
             }
             index = end
         }
+
+        if Task.isCancelled { return .cancelled }
 
         for (uniqueIndex, originalText) in uniqueTexts.enumerated() {
             guard let translatedText = uniqueTranslations[uniqueIndex],
@@ -258,7 +311,10 @@ enum PageTranslatorService {
             }
         }
 
-        return results
+        if results.isEmpty {
+            return .failed(sawNetworkFailure ? "No se pudo conectar con el traductor" : "Sin respuesta válida del traductor")
+        }
+        return .translated(results)
     }
 
     static func makeBatches(
@@ -289,30 +345,42 @@ enum PageTranslatorService {
     private static func translateBatch(
         _ batch: [TranslationTextNode],
         targetLanguageCode: String
-    ) async -> [Int: String] {
+    ) async -> (map: [Int: String], failed: Bool) {
+        if Task.isCancelled { return ([:], false) }
+
         let markerPrefix = "NVX_"
         let taggedLines = batch.map { item -> String in
-            let safeText = item.text.replacingOccurrences(of: "\n", with: " ")
+            let safeText = item.text
+                .replacingOccurrences(of: "\r", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
             return "[\(markerPrefix)\(item.id)] \(safeText)"
         }
         let joined = taggedLines.joined(separator: "\n")
 
-        guard let encoded = joined.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              let url = URL(string: "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=\(targetLanguageCode)&dt=t&q=\(encoded)") else {
-            return [:]
+        guard let url = buildTranslateRequestURL(for: joined, targetLanguageCode: targetLanguageCode) else {
+            return ([:], true)
         }
 
         var request = URLRequest(url: url)
+        request.timeoutInterval = 12
         request.setValue(BrowserIdentity.downloadUserAgent, forHTTPHeaderField: "User-Agent")
 
-        guard let (data, response) = try? await session.data(for: request),
-              let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
-              let translatedFull = parseGoogleTranslateResponse(data) else {
-            return [:]
+        do {
+            let (data, response) = try await session.data(for: request)
+            if Task.isCancelled { return ([:], false) }
+            guard let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  let translatedFull = parseGoogleTranslateResponse(data) else {
+                return ([:], true)
+            }
+            let parsed = parseTaggedTranslations(translatedFull, expectedIDs: batch.map { $0.id })
+            return (parsed, parsed.isEmpty)
+        } catch {
+            if (error as? CancellationError) != nil || (error as NSError).code == NSURLErrorCancelled {
+                return ([:], false)
+            }
+            return ([:], true)
         }
-
-        return parseTaggedTranslations(translatedFull, expectedIDs: batch.map { $0.id })
     }
 
     static func parseGoogleTranslateResponse(_ data: Data) -> String? {

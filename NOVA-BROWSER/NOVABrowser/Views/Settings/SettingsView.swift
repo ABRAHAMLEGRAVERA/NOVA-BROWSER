@@ -5,11 +5,24 @@ struct SettingsView: View {
     @Environment(\.presentationMode) private var presentationMode
     @ObservedObject var viewModel: BrowserViewModel
 
+    private enum SettingsAlertType: Identifiable {
+        case clearHistory
+        case clearCookies
+        case clearPasswords
+        case clearAllData
+
+        var id: Int {
+            switch self {
+            case .clearHistory: return 1
+            case .clearCookies: return 2
+            case .clearPasswords: return 3
+            case .clearAllData: return 4
+            }
+        }
+    }
+
     @State private var breakdown = StorageBreakdown()
-    @State private var showClearHistoryAlert = false
-    @State private var showClearCookiesAlert = false
-    @State private var showClearPasswordsAlert = false
-    @State private var showClearAllDataAlert = false
+    @State private var activeAlert: SettingsAlertType? = nil
 
     private var appVersionText: String {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
@@ -133,7 +146,7 @@ struct SettingsView: View {
                     }
 
                     Button("Borrar contraseñas guardadas") {
-                        showClearPasswordsAlert = true
+                        activeAlert = .clearPasswords
                     }
                     .foregroundColor(.red)
                 }
@@ -272,17 +285,17 @@ struct SettingsView: View {
                     }
 
                     Button("Limpiar historial") {
-                        showClearHistoryAlert = true
+                        activeAlert = .clearHistory
                     }
                     .foregroundColor(.red)
 
                     Button("Limpiar cookies y sesiones") {
-                        showClearCookiesAlert = true
+                        activeAlert = .clearCookies
                     }
                     .foregroundColor(.red)
 
                     Button("Limpiar todos los datos de navegación") {
-                        showClearAllDataAlert = true
+                        activeAlert = .clearAllData
                     }
                     .foregroundColor(.red)
                 }
@@ -341,40 +354,48 @@ struct SettingsView: View {
             .onAppear {
                 refreshStorage()
             }
-            .alert("¿Limpiar historial?", isPresented: $showClearHistoryAlert) {
-                Button("Limpiar", role: .destructive) {
-                    viewModel.clearHistory()
+            .alert(item: $activeAlert) { alertType in
+                switch alertType {
+                case .clearHistory:
+                    return Alert(
+                        title: Text("¿Limpiar historial?"),
+                        message: Text("Se borrará todo el historial de navegación guardado."),
+                        primaryButton: .destructive(Text("Limpiar")) {
+                            viewModel.clearHistory()
+                        },
+                        secondaryButton: .cancel(Text("Cancelar"))
+                    )
+                case .clearCookies:
+                    return Alert(
+                        title: Text("¿Limpiar cookies?"),
+                        message: Text("Esto cerrará sesión en los sitios web donde hayas iniciado sesión."),
+                        primaryButton: .destructive(Text("Limpiar")) {
+                            viewModel.clearCookies()
+                            refreshStorage()
+                        },
+                        secondaryButton: .cancel(Text("Cancelar"))
+                    )
+                case .clearPasswords:
+                    return Alert(
+                        title: Text("¿Borrar contraseñas?"),
+                        message: Text("Se eliminarán todas las contraseñas guardadas en el Llavero de NOVA."),
+                        primaryButton: .destructive(Text("Borrar todas")) {
+                            viewModel.passwordStore.deleteAllCredentials()
+                            viewModel.showToast("Contraseñas eliminadas")
+                        },
+                        secondaryButton: .cancel(Text("Cancelar"))
+                    )
+                case .clearAllData:
+                    return Alert(
+                        title: Text("¿Limpiar todos los datos?"),
+                        message: Text("Se eliminarán el historial, las cookies, la caché, las miniaturas y el almacenamiento local de sitios web."),
+                        primaryButton: .destructive(Text("Limpiar todo")) {
+                            viewModel.clearAllBrowsingData()
+                            refreshStorage()
+                        },
+                        secondaryButton: .cancel(Text("Cancelar"))
+                    )
                 }
-                Button("Cancelar", role: .cancel) {}
-            } message: {
-                Text("Se borrará todo el historial de navegación guardado.")
-            }
-            .alert("¿Limpiar cookies?", isPresented: $showClearCookiesAlert) {
-                Button("Limpiar", role: .destructive) {
-                    viewModel.clearCookies()
-                    refreshStorage()
-                }
-                Button("Cancelar", role: .cancel) {}
-            } message: {
-                Text("Esto cerrará sesión en los sitios web donde hayas iniciado sesión.")
-            }
-            .alert("¿Borrar contraseñas?", isPresented: $showClearPasswordsAlert) {
-                Button("Borrar todas", role: .destructive) {
-                    viewModel.passwordStore.deleteAllCredentials()
-                    viewModel.showToast("Contraseñas eliminadas")
-                }
-                Button("Cancelar", role: .cancel) {}
-            } message: {
-                Text("Se eliminarán todas las contraseñas guardadas en el Llavero de NOVA.")
-            }
-            .alert("¿Limpiar todos los datos?", isPresented: $showClearAllDataAlert) {
-                Button("Limpiar todo", role: .destructive) {
-                    viewModel.clearAllBrowsingData()
-                    refreshStorage()
-                }
-                Button("Cancelar", role: .cancel) {}
-            } message: {
-                Text("Se eliminarán el historial, las cookies, la caché, las miniaturas y el almacenamiento local de sitios web.")
             }
         }
         .navigationViewStyle(StackNavigationViewStyle())

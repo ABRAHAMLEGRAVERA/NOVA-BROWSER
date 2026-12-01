@@ -12,13 +12,16 @@ Este documento resume la refactorización técnica completa aplicada al proyecto
 - **Eliminados** (retirado de disco y de `project.pbxproj`):
   - `NOVABrowser/Views/Browser/TabStripView.swift`
 - **Modificados**:
+  - `NOVABrowser/Info.plist`
   - `NOVABrowser/App/AppDelegate.swift`
   - `NOVABrowser/Models/BrowserModels.swift`
+  - `NOVABrowser/Core/BrowserIdentity.swift`
   - `NOVABrowser/Core/FilterListParser.swift`
   - `NOVABrowser/Core/AdBlockerEngine.swift`
   - `NOVABrowser/Core/PageTranslatorService.swift`
   - `NOVABrowser/Storage/PrivacyDataManager.swift`
   - `NOVABrowser/Storage/DownloadManager.swift`
+  - `NOVABrowser/WebKit/TabSnapshotStore.swift`
   - `NOVABrowser/WebKit/WebViewPool.swift`
   - `NOVABrowser/WebKit/WebViewRepresentable.swift`
   - `NOVABrowser/ViewModels/BrowserViewModel.swift`
@@ -34,51 +37,42 @@ Este documento resume la refactorización técnica completa aplicada al proyecto
 
 ---
 
-## 2. Prioridad P0 — Autenticación Google/OAuth, Identidad WebKit y Seguridad
+## 2. Prioridad P0 — Autenticación Google/OAuth, Identidad WebKit, ATS y HTTPS
 
-- **User-Agent honesto (`BrowserIdentity.swift`)**:
-  - Eliminada la suplantación `CriOS/131...` y `Version/17.4` falsa; `applicationNameForUserAgent` usa `Version/<osVersion> Safari/605.1.15` (omitiendo `Mobile/` para mantener controles tablet/escritorio en YouTube) y `desktopUserAgent` usa cadena Safari macOS coherente.
-- **Popups OAuth reales + detección de bloqueo (`WebViewRepresentable.swift`, `MainBrowserView.swift`)**:
-  - `createWebViewWith` con `targetFrame == nil` crea una hoja modal `WebPopupSheetView` con `WKWebView` enlazado mediante `navigationAction.request`, conservando `window.opener`, `postMessage()` y `window.close()` para flujos **Google Sign-In**, además de `PopupWebViewDelegate` con KVO `[.initial, .new]`.
-  - Si Google responde con rechazo embebido (`disallowed_useragent`, `/signin/rejected`, `/signin/oauth/error` o HTTP 403 en host Google), se ofrece respaldo explícito **"Abrir en Safari"** del sistema.
+- **User-Agent honesto medido en runtime (`BrowserIdentity.swift`, `AppDelegate.swift`)**:
+  - Eliminada cualquier suplantación `CriOS` o versión falsa; al iniciar se mide `navigator.userAgent` en WebKit mediante `probeSystemUserAgentIfNeeded()` y se conserva `Version/<osVersion> Safari/605.1.15` (omitiendo `Mobile/` para preservar controles tablet/escritorio en YouTube).
+- **Popups OAuth síncronos y alerta diferida (`WebViewRepresentable.swift`, `BrowserViewModel.swift`, `MainBrowserView.swift`)**:
+  - `createWebViewWith` crea `PopupWebViewDelegate` y asigna `navigationDelegate`/`uiDelegate` de forma síncrona antes de devolver el `WKWebView`, preservando `window.opener`, `postMessage()` y `window.close()`.
+  - `PopupWebViewDelegate` maneja `didCommit`, descargas sin cerrar popups interactivos, `webViewWebContentProcessDidTerminate` y alertas JS nativas. Si Google/OAuth rechaza el WebView embebido dentro del popup, se difiere el aviso (`queueSystemBrowserSignInAfterPopupDismiss`) hasta que SwiftUI cierra el modal (`onDismiss`) para mostrar **"Abrir en Safari"** sin conflictos de presentación.
+- **Separación estricta de hosts y reglas ATS (`BrowserIdentity.swift`, `AdBlockerEngine.swift`, `FilterListParser.swift`, `Info.plist`)**:
+  - Separados `loginHosts` (estrictos de autenticación) de `essentialServiceHosts` (`drive.google.com`, `docs.google.com`, `gstatic.com`, etc.), eliminando exenciones amplias (`facebook.com`, `paypal.com`, `github.com`, `gstatic.com`) del filtro rápido de rastreadores.
+  - `Info.plist` añade permisos en español (`NSCameraUsageDescription`, `NSMicrophoneUsageDescription`, `NSLocationWhenInUseUsageDescription`, `NSPhotoLibraryAddUsageDescription`) y documenta `NSAllowsArbitraryLoadsInWebContent = true` solo para navegación web abierta.
+- **Actualización HTTPS sin degradación TLS (`BrowserIdentity.swift`, `WebViewRepresentable.swift`, `MainBrowserView.swift`, `TopToolbarView.swift`)**:
+  - `HTTPSUpgradePolicy` nunca degrada errores TLS o de certificado (`-1200 ... -1206`) a HTTP. Solo ante fallo de conexión o timeout se ofrece pantalla intermedia explícita (**"Este sitio no admite HTTPS"** / **"Continuar sin cifrar"**) y `TopToolbarView` muestra siempre el indicador **"No seguro"** en páginas HTTP incluso en Split View estrecho.
 - **Eliminación de respaldo inseguro de cookies en `UserDefaults` (`PrivacyDataManager.swift`)**:
-  - Eliminados `syncCookiesToPersistentBackup`, `restoreCookiesIntoWebKitStore` y `flushCookiesToDisk`. Al iniciar se ejecuta `PrivacyDataManager.purgeLegacyCookieBackup()` para limpiar restos previos y confiar exclusivamente en `WKHTTPCookieStore` nativo sin tocar su almacenamiento en cada cierre.
-- **Salvaguardas específicas para Google Drive, Auth y CDNs (`FilterListParser.swift`, `AdBlockerEngine.swift`)**:
-  - `essentialServiceSafeguards()` genera reglas `ignore-previous-rules` por host individual (sin alternancias `|` problemáticas) para `accounts.google.com`, `drive.google.com`, `docs.google.com`, `gstatic.com`, `googleusercontent.com`, `recaptcha.net`, etc.
-  - Excluidos hosts de autenticación de la captura automática de contraseñas (`BrowserIdentity.isAuthenticationHost`) y corregida la extracción de dominio registrable (incluyendo sufijos `.co.uk`, `.com.mx`, etc.).
+  - Eliminados respaldos manuales; se purgan restos previos al iniciar (`purgeLegacyCookieBackup()`) y se confía exclusivamente en `WKHTTPCookieStore` nativo.
 
 ---
 
-## 3. Prioridad P1 — Layout WebKit, Memoria A8X (2 GB RAM), Descargas y Recuperación
+## 3. Prioridad P1 — Layout WebKit, Descargas en Segundo Plano, YouTube y Recuperación
 
-- **Encuadre estable en Google Search y reproductores (`WebViewRepresentable.swift`)**:
-  - `WebViewHostContainer` vuelve al manejo nativo por `frame` + `autoresizingMask = [.flexibleWidth, .flexibleHeight]`, eliminando restricciones Auto Layout rígidas que desplazaban páginas tras rotaciones o cambio de ventana.
-  - `decidePolicyFor(_:preferences:decisionHandler:)` aplica `preferredContentMode` sin `unsafeBitCast` ni suposiciones inseguras de concurrencia, usando `desktopLock` (`NSLock`) en `WebViewCoordinator`.
-  - Eliminada cualquier inyección CSS global: las reglas visuales de YouTube quedan estrictamente restringidas a hosts de YouTube.
-- **Memoria 2 GB RAM, `interactionState` y audio bajo demanda (`AppDelegate.swift`, `WebViewPool.swift`, `TabSnapshotStore.swift`)**:
-  - `URLCache.shared` ajustada a **8 MB RAM / 64 MB disco** (`nova_url_cache`).
-  - `AVAudioSession` activada de forma perezosa solo cuando la pestaña activa reproduce vídeo o entra en PiP (`AudioSessionController`).
-  - Al cambiar de pestaña o pasar a segundo plano (`scenePhase`), se conserva `WKWebView.interactionState` (historial + scroll) en `Caches/NOVABrowser/TabStates/<uuid>.state` para pestañas normales (nunca a disco en privado) y se mantienen vivas pestaña activa + última reciente (MRU).
-  - Miniaturas 4:3 gestionadas en `TabSnapshotStore` (`NSCache` + JPEG en caché).
-- **Watchdog de página en blanco, recuperación de cuelgues y `goBack()` seguro**:
-  - `goBack()` solo retrocede si `webView.canGoBack == true` (nunca destruye la vista ni borra la pestaña al inicio).
-  - Watchdog no intrusivo a 3.5 s y 9 s si `body` queda vacío (`blankPageBanner` con **Recargar**, **Abrir sin bloqueador** y **Abrir en Safari**).
-  - Recuperación automática ante terminación del proceso WebKit (`webViewWebContentProcessDidTerminate`) con protección contra bucles de reinicio (máx. 2 reintentos en 15 s) + botón **"Abrir en Safari"** en `ConnectionErrorView`.
-- **Descargas `blob:` en bloques y sesión `URLSession` en segundo plano (`DownloadManager.swift`, `WebViewPool.swift`)**:
-  - Streaming por fragmentos de `512 KB` (límite de `150 MB`) mediante `novaBlobDownload`, cookies e inyección de `Referer`, soporte de Google Drive (`__novaSubmitDriveDownloadIfPresent`), limpieza de `.part` huérfanos y cierre automático de pestañas auxiliares creadas solo para disparar una descarga.
+- **Diagnóstico real para desplazamiento horizontal (`BrowserViewModel.swift`, `WebViewPool.swift`)**:
+  - Enriquecido `copyPageDiagnostics()` con `effectiveUserAgent`, `wkWebViewFrame`, `contentOffset`, `adjustedContentInset`, `safeAreaInsets`, `scrollX` y `scrollY`. **Pendiente de datos en iPad** para cualquier ajuste específico sobre Google Search tras capturar un JSON real en el iPad Air 2.
+- **Descargas en segundo plano y `blob:` (`DownloadManager.swift`, `WebViewPool.swift`, `AppDelegate.swift`, `DownloadsSheetView.swift`)**:
+  - `URLSessionDownloadTask` persiste `taskDescription = id.uuidString` y `DownloadManager` ejecuta `reconnectBackgroundTasks()` al arrancar, rescatando archivos completados en segundo plano (`completeRecoveredBackgroundFile`) aunque el mapa en memoria se haya reiniciado.
+  - `AppDelegate` protege `backgroundSessionCompletionHandlers` con `NSLock`. En `prepareForBackgroundExecution()`, solo los trabajos multihilo segmentados se pausan limpiamente al vencer los ~30 s para preservar sus segmentos, mientras la descarga `URLSession` de flujo único continúa en segundo plano (aclarado explícitamente en `DownloadsSheetView.swift`).
+  - Soporta `URL.createObjectURL`, `URL.revokeObjectURL` diferido y `HTMLAnchorElement.prototype.click` para streaming `blob:` por bloques de `512 KB` (hasta `150 MB`) + confirmación acotada en `drive.google.com` / `drive.usercontent.google.com`.
+- **Vídeo, Shorts y recuperación tras segundo plano (`WebViewPool.swift`, `BrowserViewModel.swift`)**:
+  - Captura los vídeos que estaban reproduciéndose antes de pasar a inactivo (`__novaCapturePlayingVideos`) para reanudar únicamente esos al volver, llamando `load()` solo cuando `readyState === 0 && error`.
+  - Eliminados polyfills redundantes de iOS 15.4+; en Shorts un `MutationObserver` vigila `ytp-autohide` manteniendo visibles los controles y botón `×`.
 
 ---
 
-## 4. Prioridad P2 — Gestor de Pestañas, Configuración Profesional, Traductor y Diagnóstico
+## 4. Prioridad P2 — Gestor de Pestañas, Configuración y Pruebas
 
-- **Gestor `TabSwitcherView` estilo Chrome/Safari iPad**:
-  - Selector segmentado **Pestañas** / **Privadas**, favicons por origen directo sin filtro de privacidad ni peticiones en modo privado (`URL(string: "https://\(host)/favicon.ico")`), selección múltiple para cierre en lote, confirmación al cerrar todas, reordenamiento arrastrando o desde menú contextual y reapertura de pestaña cerrada (`reopenLastClosedTab()`, historial de hasta 10 cerradas).
-- **Barra superior (`TopToolbarView.swift`) y menú contextual**:
-  - Botón Home integrado, indicador interactivo de certificado/seguridad (`SiteInfoPopoverView` con estado TLS y acción para limpiar datos del sitio), objetivos táctiles >= 44 pt y acción **"Copiar diagnóstico de página"** en el menú `⋯`.
-- **Configuración en 8 secciones (`SettingsView.swift`, `PrivacyDataManager.swift`)**:
-  - Secciones claras: **Apariencia**, **Navegación**, **Privacidad y seguridad**, **Bloqueador de anuncios**, **Descargas**, **Traductor**, **Almacenamiento y caché** (cálculo real por categorías + borrado selectivo y vista `WebsiteDataRecordsView` por dominio en `WKWebsiteDataStore`) y **Avanzado**.
-- **Traductor con privacidad y persistencia por dominio**:
-  - Aviso de privacidad antes del primer envío de texto, almacenamiento del idioma preferido por host (`siteTranslationLanguages`) y observador `MutationObserver` acotado para contenido cargado dinámicamente.
+- **Gestor `TabSwitcherView` y reordenamiento (`TabSwitcherView.swift`, `BrowserViewModel.swift`)**:
+  - Corregido `moveTab(_:before:)` para permitir avanzar 1 posición (`min(targetIndex, tabs.count)`). Eliminado `.contextMenu` en tarjetas arrastrables en favor de un botón `Menu` en cabecera con áreas táctiles >= 44 pt.
+  - `TabSnapshotStore.swift` incluye `import Combine` requerido para `ObservableObject`/`@Published`, y eliminado el código muerto `BrowserTab.isPopupWindow` y `adoptPopupRuntime`.
 
 ---
 
@@ -86,7 +80,37 @@ Este documento resume la refactorización técnica completa aplicada al proyecto
 
 - **Verificado estáticamente en entorno Linux**:
   - Paridad completa de archivos `.swift` entre disco y `NOVABrowser.xcodeproj/project.pbxproj` (sin huérfanos ni referencias rotas).
-  - Comprobación de imports (`UIKit` en todas las vistas/clases necesarias), ausencia de APIs iOS 16+ (`NavigationStack`, `.scrollContentBackground`, `.presentationDetents`, `ShareLink`, `.toolbarBackground`, `AnyLayout`, `assumeIsolated`, `.ultraThinMaterial`).
+  - Comprobación de imports (`UIKit`, `Combine`), ausencia de APIs iOS 16+ (`NavigationStack`, `.scrollContentBackground`, `.presentationDetents`, `ShareLink`, `.toolbarBackground`, `AnyLayout`, `assumeIsolated`, `.ultraThinMaterial`), y ausencia de `CriOS`, `isPopupWindow`, `adoptPopupRuntime` y `TabStripView`.
   - Validación sintáctica JavaScript (`node --check`) de todos los scripts embebidos en `WebViewPool.swift` y `WebViewRepresentable.swift`, y validación XML/JSON de `Info.plist` y `default_blocklist.json`.
-- **Pendiente de compilación y prueba física (CodeMagic + iPad Air 2 iPadOS 15.8.9)**:
-  - Compilación Xcode real (`xcodebuild`), ejecución en dispositivo/simulador de `NOVABrowserTests` y validación interactiva de OAuth Google, Google Drive, YouTube Shorts + PiP, rotación y memoria bajo múltiples pestañas en el hardware A8X.
+- **Pendiente de prueba en iPad (CodeMagic + iPad Air 2 iPadOS 15.8.9)**:
+  - Compilación real en Xcode / CodeMagic y ejecución de `NOVABrowserTests`.
+  - Prueba interactiva en hardware real de Google Sign-In, descarga de archivo grande en Google Drive, fluidez/parpadeo en YouTube Shorts + PiP, consumo de RAM en archivos `blob:` de ~100 MB y captura de diagnóstico en Google Search (`pendiente de datos en iPad`).
+
+---
+
+## 6. Ronda de Reparación y Auditoría Completa (5 Bugs + Botón `+` + Hardening iPadOS 15)
+
+1. **Botón `X` individual en `TabSwitcherView.swift`**:
+   - Eliminado `onTapGesture` y `contentShape` del contenedor padre de la tarjeta y restringido `.onDrag` únicamente a la vista previa.
+   - Los botones `Menu` y `X` quedan como hermanos independientes con área táctil >= `44 × 44 pt` para cerrar exclusivamente la pestaña seleccionada.
+2. **YouTube (guardar vídeo en lista/playlist sin bloqueo ni crash)**:
+   - Corregido en `WebViewPool.swift` el bug de `applyForceDarkMode` donde el filtro compartía la cadena `window.__novaDarkScript` y borraba accidentalmente el script principal de escudo/vídeo.
+   - Restaurada la visibilidad e interacción de menús y modales nativos de YouTube (`ytd-masthead #end`, `#avatar-btn`, `tp-yt-paper-dialog`, `ytm-bottom-sheet-renderer`, `ytd-popup-container`), sustituyendo el bucle de reevaluación agresiva por `hasOpenYouTubeDialog()` y throttling de `2500 ms`.
+   - Reemplazado el array ilimitado de `MutationObserver` en Shorts por limpieza de nodos desconectados y límite de `6` observadores.
+   - En `WebViewPool.swift`, el script principal evita ejecutarse dentro de ventanas emergentes (`window.opener`).
+3. **ChatGPT web y flujo OAuth (`BrowserIdentity.swift`, `FilterListParser.swift`, `WebViewPool.swift`, `WebViewRepresentable.swift`)**:
+   - Añadidos `auth.openai.com`, `auth0.openai.com`, `auth0.com` a `loginHosts` y `chatgpt.com`, `chat.openai.com`, `openai.com`, `oaistatic.com`, `oaiusercontent.com`, `cloudflare.com`, `challenges.cloudflare.com`, `turnstile.cloudflare.com` a `essentialServiceHosts` y reglas `ignore-previous-rules` (sin disyunciones `|`).
+   - Habilitado `javaScriptCanOpenWindowsAutomatically = true` (con filtrado de anuncios en `createWebViewWith`) para popups asíncronos, retención síncrona de `PopupWebViewDelegate` y manejo de errores/popups anidados en `PopupWebViewDelegate`.
+   - Limitada la recarga automática tras `webViewWebContentProcessDidTerminate` a `1` reintento en `25 s`, mostrando `ConnectionErrorView` con acción explícita **"Abrir en Safari"** ante fallos repetidos, sin falsificar User-Agent ni relajar TLS.
+4. **Traductor de páginas (`PageTranslatorService.swift`, `BrowserViewModel.swift`, `TopToolbarView.swift`, `MainBrowserView.swift`)**:
+   - Corregida la codificación de parámetros mediante `URLComponents` + `URLQueryItem` (evita romper textos con `&`, `+`, `=`).
+   - Añadido `TranslationOutcome`, límites (`600` nodos DOM / `8000` visitados), concurrencia acotada (`3` lotes simultáneos), timeouts (`12 s` / `24 s`), cancelación por pestaña (`translationTasks` + `translationTokens`), validación por URL y `WKWebView`, aplicación JS por lotes de `60` elementos con escape de `\u2028`/`\u2029` y etiqueta estable en el `Menu` del traductor.
+5. **Retroceso de navegación (`BrowserViewModel.swift`, `WebViewPool.swift`, `WebViewRepresentable.swift`)**:
+   - Protegido `WebViewRepresentable.updateUIView` para no recargar `tab.currentURL` sobre un `interactionState` restaurado (`didRestoreInteractionState` validado con `url != nil || backForwardList.currentItem != nil`).
+   - `goBack()` y `goForward()` usan el `WKBackForwardList` real (restaurando runtime si fue evictado y saltando entradas `about:blank`), nunca llaman `reload()`, y sincronizan `canGoBack`/`canGoForward` en cambios SPA (`urlObservation`).
+6. **Botón `+` en `TopToolbarView.swift` y auditoría de seguridad/estabilidad**:
+   - Añadido el botón `+` junto al contador `[ N ]` para crear una pestaña normal con un toque manteniendo compatibilidad en ancho completo y Split View.
+   - Unificados los `.alert` apilados en `MainBrowserView.swift` y `SettingsView.swift` con `.alert(item:)`.
+   - Protegidos los diálogos JS y permisos multimedia de WebKit (`OnceBox` + `canPresent`) para garantizar que cada completion/decision handler se invoque una única vez sin excepciones de WebKit.
+   - Eliminado `fatalError` en `ensureRuntime`, sustituidos accesos sin validar a `tabs[activeTabIndex]`, acotada la caché en memoria de `interactionState` a `12` entradas, sustituidos `FileHandle.write(_:)` por escritura con manejo de errores en `DownloadManager.swift`, y redactados query/fragment en `copyPageDiagnostics()` y `__novaCollectDiagnostics()`.
+

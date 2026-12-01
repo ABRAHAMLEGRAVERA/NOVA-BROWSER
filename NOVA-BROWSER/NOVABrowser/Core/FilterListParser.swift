@@ -83,13 +83,21 @@ enum FilterListParser {
             return nil
         }
 
+        if pathPart.contains("|") || pathPart.contains("{") || pathPart.contains("}") {
+            return nil
+        }
+
         let escapedDomain = NSRegularExpression.escapedPattern(for: domainPart)
-        var regex = "^https?://([a-z0-9-]+\\.)*\(escapedDomain)(:|/|$)"
+        var regex = "^https?://([a-z0-9-]+\\.)*\(escapedDomain)[:/]"
         if !pathPart.isEmpty {
             let cleanPath = pathPart.replacingOccurrences(of: "*", with: ".*")
             guard isSafeASCII(cleanPath) else { return nil }
             let escapedPath = escapePathExceptWildcard(pathPart)
-            regex = "^https?://([a-z0-9-]+\\.)*\(escapedDomain)\(escapedPath)"
+            if pathPart.hasPrefix("/") || pathPart.hasPrefix(":") {
+                regex = "^https?://([a-z0-9-]+\\.)*\(escapedDomain)\(escapedPath)"
+            } else {
+                regex = "^https?://([a-z0-9-]+\\.)*\(escapedDomain)[:/?]\(escapedPath)"
+            }
         }
 
         let trigger = ContentBlockerRule.Trigger(
@@ -146,22 +154,28 @@ enum FilterListParser {
 
     static func essentialServiceSafeguards() -> [ContentBlockerRule] {
         // One rule per host without regex alternation (|), preserving WebKit WKContentRuleListStore compatibility.
-        let patterns: [String] = [
-            "^https?://accounts\\.google\\.com/",
-            "^https?://accounts\\.youtube\\.com/",
-            "^https?://myaccount\\.google\\.com/",
-            "^https?://drive\\.google\\.com/",
-            "^https?://docs\\.google\\.com/",
-            "^https?://apis\\.google\\.com/",
-            "^https?://www\\.google\\.com/recaptcha/",
-            "^https?://([a-z0-9-]+\\.)*gstatic\\.com/",
-            "^https?://([a-z0-9-]+\\.)*googleusercontent\\.com/",
-            "^https?://([a-z0-9-]+\\.)*recaptcha\\.net/",
-            "^https?://appleid\\.apple\\.com/",
-            "^https?://idmsa\\.apple\\.com/",
-            "^https?://login\\.microsoftonline\\.com/",
-            "^https?://login\\.live\\.com/"
+        let subdomainHosts: Set<String> = [
+            "gstatic.com",
+            "googleusercontent.com",
+            "recaptcha.net",
+            "auth0.com",
+            "openai.com",
+            "oaistatic.com",
+            "oaiusercontent.com",
+            "cloudflare.com"
         ]
+        var patterns: [String] = []
+        let allHosts = BrowserIdentity.loginHosts + BrowserIdentity.essentialServiceHosts
+        for host in allHosts {
+            let escaped = NSRegularExpression.escapedPattern(for: host)
+            if subdomainHosts.contains(host) {
+                patterns.append("^https?://([a-z0-9-]+\\.)*\(escaped)/")
+            } else {
+                patterns.append("^https?://\(escaped)/")
+            }
+        }
+        patterns.append("^https?://www\\.google\\.com/recaptcha/")
+
         return patterns.map { pattern in
             ContentBlockerRule(
                 trigger: ContentBlockerRule.Trigger(

@@ -78,7 +78,7 @@ final class AdBlockQuickFilter {
     }
 
     static func isTrustedAuthDomain(_ host: String) -> Bool {
-        BrowserIdentity.isAuthenticationHost(host)
+        BrowserIdentity.isLoginHost(host)
     }
 
     private static func isDomainWhitelisted(_ host: String?, whitelistedDomains: [String]) -> Bool {

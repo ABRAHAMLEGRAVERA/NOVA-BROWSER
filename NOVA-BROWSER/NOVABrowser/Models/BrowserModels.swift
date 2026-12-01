@@ -104,9 +104,9 @@ struct BrowserTab: Identifiable, Codable, Equatable {
     var isTranslating: Bool
     var pendingCredentialSave: PendingCredentialSave?
     var openerTabID: UUID?
-    var isPopupWindow: Bool
     var hasCommittedPage: Bool
     var blankPageSuspected: Bool
+    var httpFallbackCandidateURLString: String?
     var lastAccessedAt: Date
 
     init(
@@ -129,9 +129,9 @@ struct BrowserTab: Identifiable, Codable, Equatable {
         isTranslating: Bool = false,
         pendingCredentialSave: PendingCredentialSave? = nil,
         openerTabID: UUID? = nil,
-        isPopupWindow: Bool = false,
         hasCommittedPage: Bool = false,
         blankPageSuspected: Bool = false,
+        httpFallbackCandidateURLString: String? = nil,
         lastAccessedAt: Date = Date()
     ) {
         self.id = id
@@ -153,9 +153,9 @@ struct BrowserTab: Identifiable, Codable, Equatable {
         self.isTranslating = isTranslating
         self.pendingCredentialSave = pendingCredentialSave
         self.openerTabID = openerTabID
-        self.isPopupWindow = isPopupWindow
         self.hasCommittedPage = hasCommittedPage
         self.blankPageSuspected = blankPageSuspected
+        self.httpFallbackCandidateURLString = httpFallbackCandidateURLString
         self.lastAccessedAt = lastAccessedAt
     }
 
@@ -217,9 +217,9 @@ struct BrowserTab: Identifiable, Codable, Equatable {
         isTranslating = false
         pendingCredentialSave = nil
         openerTabID = nil
-        isPopupWindow = false
         hasCommittedPage = false
         blankPageSuspected = false
+        httpFallbackCandidateURLString = nil
     }
 
     func encode(to encoder: Encoder) throws {

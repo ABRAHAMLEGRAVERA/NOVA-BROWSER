@@ -39,14 +39,20 @@ enum AudioSessionController {
 }
 
 final class AppDelegate: NSObject, UIApplicationDelegate {
+    private static let handlerLock = NSLock()
     private static var backgroundSessionCompletionHandlers: [String: () -> Void] = [:]
 
     static func registerBackgroundCompletionHandler(_ handler: @escaping () -> Void, forIdentifier identifier: String) {
+        handlerLock.lock()
         backgroundSessionCompletionHandlers[identifier] = handler
+        handlerLock.unlock()
     }
 
     static func consumeBackgroundCompletionHandler(forIdentifier identifier: String) -> (() -> Void)? {
-        backgroundSessionCompletionHandlers.removeValue(forKey: identifier)
+        handlerLock.lock()
+        let handler = backgroundSessionCompletionHandlers.removeValue(forKey: identifier)
+        handlerLock.unlock()
+        return handler
     }
 
     func application(
@@ -60,8 +66,9 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
             diskPath: "nova_url_cache"
         )
 
-        // Declare playback category lazily without activating at launch so background audio in other apps is untouched
+        // Probe real WebKit navigator.userAgent and configure playback category lazily without activating at launch
         Task { @MainActor in
+            BrowserIdentity.probeSystemUserAgentIfNeeded()
             AudioSessionController.configureCategoryIfNeeded()
         }
         return true

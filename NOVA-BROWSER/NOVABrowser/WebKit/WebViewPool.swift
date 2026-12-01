@@ -25,6 +25,7 @@ final class WebTabRuntime {
     let coordinator: WebViewCoordinator
     var lastUsedAt: Date
     var hasLoadedInitialURL: Bool = false
+    var didRestoreInteractionState: Bool = false
 
     init(
         tabID: UUID,
@@ -54,9 +55,12 @@ final class WebTabRuntime {
 @MainActor
 final class WebViewPool {
     static let maxLiveWebViewsForiPadAir2 = 4
+    private static let maxInMemoryInteractionStates = 12
+    private static let standaloneDarkScriptMarker = "/* __NOVA_STANDALONE_DARK_SCRIPT__ */"
 
     private var runtimes: [UUID: WebTabRuntime] = [:]
     private var inMemoryInteractionStates: [UUID: Any] = [:]
+    private var inMemoryStateOrder: [UUID] = []
     private var lastActiveTabID: UUID?
     private let sharedNormalProcessPool = WKProcessPool()
     private var incognitoDataStore: WKWebsiteDataStore = .nonPersistent()
@@ -139,6 +143,7 @@ final class WebViewPool {
         config.allowsPictureInPictureMediaPlayback = true
         config.allowsAirPlayForMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
+        // Allow async JS-initiated OAuth popups (ChatGPT, YouTube, etc.); createWebViewWith filters ad popups.
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
         if #available(iOS 15.4, *) {
             config.preferences.isElementFullscreenEnabled = true
@@ -193,59 +198,13 @@ final class WebViewPool {
             webView.interactionState = savedState
             if webView.url != nil || webView.backForwardList.currentItem != nil {
                 runtime.hasLoadedInitialURL = true
+                runtime.didRestoreInteractionState = true
+            } else {
+                discardSavedInteractionState(for: tab.id)
             }
         }
 
         runtimes[tab.id] = runtime
-        return runtime
-    }
-
-    func adoptPopupRuntime(
-        tabID: UUID,
-        isIncognito: Bool,
-        isDesktopMode: Bool,
-        webView: WKWebView,
-        adBlockerRuleList: WKContentRuleList?,
-        adBlockerEnabled: Bool,
-        isWhitelisted: Bool,
-        forceDarkWebPages: Bool,
-        videoPerformanceMode: Bool,
-        coordinatorFactory: (UUID) -> WebViewCoordinator
-    ) -> WebTabRuntime {
-        lastActiveTabID = tabID
-        evictIfNeeded(excluding: tabID)
-
-        let coordinator = coordinatorFactory(tabID)
-        coordinator.setDesktopMode(isDesktopMode)
-        let weakHandler = WeakScriptMessageHandler(delegate: coordinator)
-        let userContent = webView.configuration.userContentController
-        userContent.removeAllScriptMessageHandlers()
-        userContent.add(weakHandler, name: "novaTracker")
-        userContent.add(weakHandler, name: "novaVideo")
-        userContent.add(weakHandler, name: "novaPageEvent")
-        userContent.add(weakHandler, name: "novaBlobDownload")
-        userContent.addUserScript(Self.makeVideoAndFullscreenEarlyScript())
-        userContent.addUserScript(Self.makeShieldAndVideoEndScript(
-            forceDarkWebPages: forceDarkWebPages,
-            videoPerformanceMode: videoPerformanceMode
-        ))
-        userContent.removeAllContentRuleLists()
-        if adBlockerEnabled, !isWhitelisted, let ruleList = adBlockerRuleList {
-            userContent.add(ruleList)
-        }
-
-        webView.navigationDelegate = coordinator
-        webView.uiDelegate = coordinator
-        coordinator.attachObservers(to: webView)
-
-        let runtime = WebTabRuntime(
-            tabID: tabID,
-            isIncognito: isIncognito,
-            webView: webView,
-            coordinator: coordinator
-        )
-        runtime.hasLoadedInitialURL = (webView.url != nil)
-        runtimes[tabID] = runtime
         return runtime
     }
 
@@ -254,14 +213,14 @@ final class WebViewPool {
         for (_, runtime) in runtimes {
             let controller = runtime.webView.configuration.userContentController
             let currentScripts = controller.userScripts
-            let kept = currentScripts.filter { !$0.source.contains("window.__novaDarkScript") }
+            let kept = currentScripts.filter { !$0.source.contains(Self.standaloneDarkScriptMarker) }
             controller.removeAllUserScripts()
             for script in kept {
                 controller.addUserScript(script)
             }
             controller.addUserScript(
                 WKUserScript(
-                    source: "window.__novaDarkScript = true; \(js)",
+                    source: "\(Self.standaloneDarkScriptMarker)\n\(js)",
                     injectionTime: .atDocumentEnd,
                     forMainFrameOnly: false
                 )
@@ -332,7 +291,7 @@ final class WebViewPool {
               let state = runtime.webView.interactionState else {
             return
         }
-        inMemoryInteractionStates[tabID] = state
+        cacheInMemoryInteractionState(state, for: tabID)
         guard !isIncognito else { return }
         writeInteractionStateToDisk(state, tabID: tabID)
     }
@@ -350,14 +309,25 @@ final class WebViewPool {
         guard !isIncognito else { return nil }
         let fileURL = stateFileURL(for: tabID)
         if let data = try? Data(contentsOf: fileURL) {
-            inMemoryInteractionStates[tabID] = data
+            cacheInMemoryInteractionState(data, for: tabID)
             return data
         }
         return nil
     }
 
+    private func cacheInMemoryInteractionState(_ state: Any, for tabID: UUID) {
+        inMemoryInteractionStates[tabID] = state
+        inMemoryStateOrder.removeAll { $0 == tabID }
+        inMemoryStateOrder.append(tabID)
+        while inMemoryStateOrder.count > Self.maxInMemoryInteractionStates {
+            let evictedID = inMemoryStateOrder.removeFirst()
+            inMemoryInteractionStates.removeValue(forKey: evictedID)
+        }
+    }
+
     func discardSavedInteractionState(for tabID: UUID) {
         inMemoryInteractionStates.removeValue(forKey: tabID)
+        inMemoryStateOrder.removeAll { $0 == tabID }
         let fileURL = stateFileURL(for: tabID)
         diskQueue.async {
             try? FileManager.default.removeItem(at: fileURL)
@@ -366,6 +336,7 @@ final class WebViewPool {
 
     func discardAllSavedStates() {
         inMemoryInteractionStates.removeAll()
+        inMemoryStateOrder.removeAll()
         let dir = statesDirectory
         diskQueue.async {
             if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
@@ -378,6 +349,7 @@ final class WebViewPool {
 
     func pruneSavedStates(keeping validTabIDs: Set<UUID>) {
         inMemoryInteractionStates = inMemoryInteractionStates.filter { validTabIDs.contains($0.key) }
+        inMemoryStateOrder.removeAll { !validTabIDs.contains($0) }
         let dir = statesDirectory
         diskQueue.async {
             guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
@@ -477,37 +449,52 @@ final class WebViewPool {
             window.__novaVideoEarly = true;
 
             try {
-                if (typeof Object.hasOwn !== 'function') {
-                    Object.hasOwn = function(obj, prop) {
-                        return obj != null && Object.prototype.hasOwnProperty.call(Object(obj), prop);
+                var blobRegistry = new Map();
+                var origCreateObjectURL = URL.createObjectURL;
+                var origRevokeObjectURL = URL.revokeObjectURL;
+                if (typeof origCreateObjectURL === 'function') {
+                    URL.createObjectURL = function(obj) {
+                        var url = origCreateObjectURL.apply(this, arguments);
+                        try {
+                            if (typeof url === 'string' && obj instanceof Blob) {
+                                if (blobRegistry.size >= 16) {
+                                    var oldestKey = blobRegistry.keys().next().value;
+                                    blobRegistry.delete(oldestKey);
+                                }
+                                blobRegistry.set(url, obj);
+                            }
+                        } catch (e) {}
+                        return url;
                     };
                 }
-                function atPolyfill(n) {
-                    n = Math.trunc(n) || 0;
-                    if (n < 0) n += this.length;
-                    if (n < 0 || n >= this.length) return undefined;
-                    return this[n];
-                }
-                if (!Array.prototype.at) {
-                    Object.defineProperty(Array.prototype, 'at', { value: atPolyfill, configurable: true, writable: true });
-                }
-                if (!String.prototype.at) {
-                    Object.defineProperty(String.prototype, 'at', { value: atPolyfill, configurable: true, writable: true });
-                }
-                if (typeof window.structuredClone !== 'function') {
-                    window.structuredClone = function(val) {
-                        return val === undefined ? undefined : JSON.parse(JSON.stringify(val));
+                if (typeof origRevokeObjectURL === 'function') {
+                    URL.revokeObjectURL = function(url) {
+                        if (blobRegistry.has(url)) {
+                            setTimeout(function() {
+                                blobRegistry.delete(url);
+                            }, 15000);
+                        }
+                        return origRevokeObjectURL.apply(this, arguments);
                     };
                 }
-                if (window.crypto && typeof window.crypto.randomUUID !== 'function') {
-                    window.crypto.randomUUID = function() {
-                        return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
-                            var r = (Math.random() * 16) | 0;
-                            var v = c === 'x' ? r : (r & 0x3) | 0x8;
-                            return v.toString(16);
-                        });
-                    };
-                }
+                window.__novaGetTrackedBlob = function(url) {
+                    return blobRegistry.get(url) || null;
+                };
+
+                var origAnchorClick = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function() {
+                    try {
+                        var href = this.getAttribute ? this.getAttribute('href') : this.href;
+                        if (href && typeof href === 'string' && href.indexOf('blob:') === 0) {
+                            var dlName = (this.getAttribute && this.getAttribute('download')) || this.download || 'archivo';
+                            if (typeof window.__novaStreamBlobURL === 'function') {
+                                window.__novaStreamBlobURL(href, dlName);
+                                return;
+                            }
+                        }
+                    } catch (e) {}
+                    return origAnchorClick.apply(this, arguments);
+                };
             } catch (e) {}
 
             try {
@@ -638,19 +625,51 @@ final class WebViewPool {
                 return false;
             };
 
+            window.__novaCapturePlayingVideos = function() {
+                try {
+                    var videos = document.querySelectorAll('video');
+                    var playingIndices = [];
+                    for (var i = 0; i < videos.length; i++) {
+                        var v = videos[i];
+                        if (!v.paused && !v.ended && v.readyState > 0) {
+                            playingIndices.push(i);
+                        }
+                    }
+                    window.__novaWasPlaying = playingIndices;
+                    return playingIndices.length > 0;
+                } catch (e) {
+                    window.__novaWasPlaying = [];
+                    return false;
+                }
+            };
+
             window.__novaRecoverActiveVideo = function() {
                 try {
-                    var v = findBestVideo(document);
-                    if (!v) return false;
-                    v.playsInline = true;
-                    if (v.readyState === 0 && typeof v.load === 'function') {
-                        v.load();
+                    var indices = Array.isArray(window.__novaWasPlaying) ? window.__novaWasPlaying : [];
+                    window.__novaWasPlaying = [];
+                    if (indices.length === 0) return false;
+                    var videos = document.querySelectorAll('video');
+                    var recovered = false;
+                    for (var k = 0; k < indices.length; k++) {
+                        var idx = indices[k];
+                        var v = videos[idx];
+                        if (!v) continue;
+                        v.playsInline = true;
+                        if (v.readyState === 0 && v.error && typeof v.load === 'function') {
+                            v.load();
+                        }
+                        if (v.paused && !v.ended && typeof v.play === 'function') {
+                            var p = v.play();
+                            if (p && typeof p.catch === 'function') p.catch(function() {});
+                            recovered = true;
+                        } else if (!v.paused && !v.ended && v.readyState >= 1) {
+                            try {
+                                v.currentTime = v.currentTime;
+                                recovered = true;
+                            } catch (err) {}
+                        }
                     }
-                    if (v.paused && !v.ended && typeof v.play === 'function') {
-                        var p = v.play();
-                        if (p && typeof p.catch === 'function') p.catch(function() {});
-                    }
-                    return true;
+                    return recovered;
                 } catch (e) {
                     return false;
                 }
@@ -680,6 +699,11 @@ final class WebViewPool {
             window.__novaShieldInjected = true;
 
             var isTopFrame = (window.top === window.self);
+            var isPopupWindow = false;
+            try { isPopupWindow = !!window.opener; } catch (e) {}
+            if (isPopupWindow) {
+                return;
+            }
             if (!isTopFrame && !document.querySelector('video')) {
                 document.addEventListener('loadedmetadata', function() {
                     try {
@@ -744,14 +768,59 @@ final class WebViewPool {
                 (document.head || document.documentElement).appendChild(style);
             }
 
+            var observedShortsObservers = [];
+            function pruneDisconnectedShortsObservers() {
+                for (var i = observedShortsObservers.length - 1; i >= 0; i--) {
+                    var item = observedShortsObservers[i];
+                    if (!item || !item.el || !item.el.isConnected) {
+                        if (item && item.obs) {
+                            try { item.obs.disconnect(); } catch (e) {}
+                        }
+                        observedShortsObservers.splice(i, 1);
+                    }
+                }
+            }
+
+            function hasObservedShortsPlayer(el) {
+                for (var i = 0; i < observedShortsObservers.length; i++) {
+                    if (observedShortsObservers[i].el === el) return true;
+                }
+                return false;
+            }
+
             function keepShortsControlsVisible() {
                 if (!isYouTube) return;
                 var path = (location.pathname || '/').toLowerCase();
-                if (path.indexOf('/shorts') !== 0) return;
+                if (path.indexOf('/shorts') !== 0) {
+                    if (observedShortsObservers.length > 0) {
+                        for (var k = 0; k < observedShortsObservers.length; k++) {
+                            try { observedShortsObservers[k].obs.disconnect(); } catch (e) {}
+                        }
+                        observedShortsObservers = [];
+                    }
+                    return;
+                }
                 try {
-                    var players = document.querySelectorAll('ytd-shorts .html5-video-player, ytm-shorts-player, #shorts-player, .html5-video-player.ytp-autohide');
+                    pruneDisconnectedShortsObservers();
+                    var players = document.querySelectorAll('ytd-shorts .html5-video-player, ytm-shorts-player, #shorts-player, .html5-video-player');
                     for (var i = 0; i < players.length; i++) {
-                        players[i].classList.remove('ytp-autohide');
+                        var p = players[i];
+                        if (p.classList && p.classList.contains('ytp-autohide')) {
+                            p.classList.remove('ytp-autohide');
+                        }
+                        if (!hasObservedShortsPlayer(p) && observedShortsObservers.length < 6 && typeof MutationObserver === 'function') {
+                            (function(targetPlayer) {
+                                var obs = new MutationObserver(function() {
+                                    if ((location.pathname || '/').toLowerCase().indexOf('/shorts') === 0 &&
+                                        targetPlayer.isConnected &&
+                                        targetPlayer.classList && targetPlayer.classList.contains('ytp-autohide')) {
+                                        targetPlayer.classList.remove('ytp-autohide');
+                                    }
+                                });
+                                obs.observe(targetPlayer, { attributes: true, attributeFilter: ['class'] });
+                                observedShortsObservers.push({ el: targetPlayer, obs: obs });
+                            })(p);
+                        }
                     }
                     var closeBtns = document.querySelectorAll('ytd-engagement-panel-title-header-renderer #visibility-button, ytm-engagement-panel-title-header-renderer button, ytd-engagement-panel-section-list-renderer button[aria-label*="Cerrar"], ytd-engagement-panel-section-list-renderer button[aria-label*="Close"]');
                     for (var j = 0; j < closeBtns.length; j++) {
@@ -872,13 +941,10 @@ final class WebViewPool {
                     var ytStyle = document.createElement('style');
                     ytStyle.id = 'nova-yt-app-css';
                     ytStyle.textContent = [
-                        'ytd-masthead #end, ytd-masthead #voice-search-button, ytd-masthead ytd-topbar-menu-button-renderer, ytd-masthead ytd-notification-topbar-button-renderer, ytd-masthead #avatar-btn {',
+                        'ytd-masthead #voice-search-button {',
                         '  display: none !important;',
                         '}',
                         'ytd-masthead #center { max-width: 580px !important; margin: 0 auto !important; }',
-                        'ytm-mobile-topbar-renderer ytm-topbar-menu-button-renderer, ytm-mobile-topbar-renderer button[aria-label*="Cuenta"], ytm-mobile-topbar-renderer button[aria-label*="Account"] {',
-                        '  display: none !important;',
-                        '}',
                         'html[data-nova-yt-bar="1"] ytd-mini-guide-renderer { display: none !important; }',
                         'html[data-nova-yt-bar="1"] ytd-page-manager { margin-left: 0 !important; padding-bottom: 52px !important; }',
                         'html[data-nova-yt-bar="1"] ytm-app { padding-bottom: 52px !important; }',
@@ -890,11 +956,8 @@ final class WebViewPool {
                         'html[data-nova-yt-mode="shorts"] ytd-page-manager, html[data-nova-yt-mode="shorts"] #page-manager {',
                         '  margin-top: 0 !important; padding-top: 0 !important; padding-bottom: 48px !important;',
                         '}',
-                        'html[data-nova-yt-mode="shorts"] .ytp-chrome-top, html[data-nova-yt-mode="shorts"] .ytp-chrome-top-buttons, html[data-nova-yt-mode="shorts"] ytd-reel-player-header-renderer, html[data-nova-yt-mode="shorts"] #menu-button {',
+                        'html[data-nova-yt-mode="shorts"] .ytp-chrome-top, html[data-nova-yt-mode="shorts"] .ytp-chrome-top-buttons, html[data-nova-yt-mode="shorts"] .ytp-chrome-bottom, html[data-nova-yt-mode="shorts"] .html5-video-player.ytp-autohide .ytp-chrome-top, html[data-nova-yt-mode="shorts"] .html5-video-player.ytp-autohide .ytp-chrome-bottom, html[data-nova-yt-mode="shorts"] ytd-reel-player-header-renderer, html[data-nova-yt-mode="shorts"] #menu-button {',
                         '  opacity: 1 !important; visibility: visible !important; pointer-events: auto !important;',
-                        '}',
-                        'ytd-engagement-panel-section-list-renderer, ytm-engagement-panel-section-list-renderer, ytd-popup-container, tp-yt-paper-dialog, tp-yt-iron-dropdown, ytd-menu-popup-renderer, ytm-bottom-sheet-renderer, .ytm-bottom-sheet-container, yt-sheet-view-model, .ytSheetViewModelHost {',
-                        '  z-index: 3000 !important;',
                         '}',
                         'ytd-engagement-panel-title-header-renderer, ytd-engagement-panel-title-header-renderer #header, ytd-engagement-panel-title-header-renderer #visibility-button, ytm-engagement-panel-title-header-renderer {',
                         '  display: flex !important; visibility: visible !important; opacity: 1 !important;',
@@ -1133,16 +1196,37 @@ final class WebViewPool {
                     }
                 }, { passive: true });
 
+                function hasOpenYouTubeDialog() {
+                    try {
+                        var dialogs = document.querySelectorAll('tp-yt-paper-dialog, ytm-bottom-sheet-renderer, .ytm-bottom-sheet-container, yt-sheet-view-model');
+                        for (var i = 0; i < dialogs.length; i++) {
+                            var d = dialogs[i];
+                            if (d.getAttribute('aria-hidden') === 'true') continue;
+                            var st = window.getComputedStyle(d);
+                            if (st && st.display !== 'none' && st.visibility !== 'hidden') {
+                                return true;
+                            }
+                        }
+                    } catch (e) {}
+                    return false;
+                }
+
                 var lastHref = location.href;
-                setInterval(function() {
+                if (window.__novaYTInterval) {
+                    clearInterval(window.__novaYTInterval);
+                }
+                window.__novaYTInterval = setInterval(function() {
+                    if (document.hidden) return;
                     if (location.href !== lastHref) {
                         lastHref = location.href;
                         onYouTubeRouteChange();
                     }
-                    sweepAdContainers(false);
-                    attachScopedPlayerObserver();
-                    keepShortsControlsVisible();
-                }, 1500);
+                    if (!hasOpenYouTubeDialog()) {
+                        sweepAdContainers(false);
+                        attachScopedPlayerObserver();
+                        keepShortsControlsVisible();
+                    }
+                }, 2500);
             }
 
             if (isYouTube) {
@@ -1168,9 +1252,9 @@ final class WebViewPool {
                 var handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.novaBlobDownload;
                 if (!handler) return;
                 var token = 'blob_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
-                fetch(blobURL).then(function(resp) {
-                    return resp.blob();
-                }).then(function(blob) {
+                var tracked = (typeof window.__novaGetTrackedBlob === 'function') ? window.__novaGetTrackedBlob(blobURL) : null;
+                var blobPromise = tracked ? Promise.resolve(tracked) : fetch(blobURL).then(function(resp) { return resp.blob(); });
+                blobPromise.then(function(blob) {
                     var maxBytes = 150 * 1024 * 1024;
                     handler.postMessage({
                         action: 'start',
@@ -1215,6 +1299,7 @@ final class WebViewPool {
                     handler.postMessage({ action: 'error', token: token, message: String(err) });
                 });
             }
+            window.__novaStreamBlobURL = streamBlobURL;
 
             document.addEventListener('click', function(e) {
                 var anchor = e.target && e.target.closest ? e.target.closest('a[href^="blob:"]') : null;
@@ -1230,13 +1315,28 @@ final class WebViewPool {
 
             window.__novaSubmitDriveDownloadIfPresent = function() {
                 try {
-                    var form = document.querySelector('#download-form, form[action*="download"]');
-                    if (form) {
-                        form.submit();
-                        return true;
+                    var h = (location.hostname || '').toLowerCase();
+                    if (h !== 'drive.google.com' && h !== 'drive.usercontent.google.com') {
+                        return false;
                     }
-                } catch (e) {}
-                return false;
+                    if (window.__novaDriveSubmittedURL === location.href) {
+                        return false;
+                    }
+                    var form = document.querySelector('#download-form')
+                        || document.querySelector('form[action*="drive.usercontent.google.com/download"]')
+                        || document.querySelector('form[action*="/uc"]');
+                    if (!form) return false;
+                    var hasConfirmInput = !!form.querySelector('input[name="confirm"]');
+                    var hasWarningCue = !!document.querySelector('.uc-warning-caption, .uc-name-size, #download-form');
+                    if (!hasConfirmInput && !hasWarningCue) {
+                        return false;
+                    }
+                    window.__novaDriveSubmittedURL = location.href;
+                    form.submit();
+                    return true;
+                } catch (e) {
+                    return false;
+                }
             };
 
             // Layout & Viewport Diagnostics
@@ -1248,13 +1348,16 @@ final class WebViewPool {
                     var metaViewport = document.querySelector('meta[name="viewport"]');
                     var bodyStyle = body ? window.getComputedStyle(body) : null;
                     var docStyle = docEl ? window.getComputedStyle(docEl) : null;
+                    var sanitizedOriginPath = (location.origin || '') + (location.pathname || '/');
                     return JSON.stringify({
-                        url: location.href,
+                        originPath: sanitizedOriginPath,
                         userAgent: navigator.userAgent,
                         innerWidth: window.innerWidth,
                         innerHeight: window.innerHeight,
                         clientWidth: docEl ? docEl.clientWidth : 0,
                         scrollWidth: docEl ? docEl.scrollWidth : 0,
+                        scrollX: window.scrollX || window.pageXOffset || 0,
+                        scrollY: window.scrollY || window.pageYOffset || 0,
                         visualViewport: {
                             width: vv.width || null,
                             height: vv.height || null,
@@ -1283,7 +1386,8 @@ final class WebViewPool {
                 var sensitive = [
                     'accounts.google.com', 'accounts.youtube.com', 'myaccount.google.com',
                     'appleid.apple.com', 'idmsa.apple.com', 'login.microsoftonline.com',
-                    'login.live.com', 'login.microsoft.com'
+                    'login.live.com', 'login.microsoft.com',
+                    'auth.openai.com', 'auth0.openai.com', 'auth0.com', 'chatgpt.com'
                 ];
                 for (var i = 0; i < sensitive.length; i++) {
                     if (clean === sensitive[i] || clean.endsWith('.' + sensitive[i])) return true;
@@ -1400,16 +1504,20 @@ final class WebViewPool {
                     }
                     if (needsRebuild) {
                         var entries = [];
+                        var visited = 0;
+                        var maxVisited = 8000;
                         var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null, false);
                         var node;
                         while ((node = walker.nextNode())) {
+                            visited++;
+                            if (visited > maxVisited) break;
                             var parent = node.parentElement;
                             if (!parent) continue;
                             if (skipTags[parent.tagName]) continue;
                             if (parent.closest && parent.closest('.notranslate, [contenteditable="true"], #nova-yt-bottom-bar, svg')) continue;
                             var raw = node.nodeValue || '';
                             var trimmed = raw.trim();
-                            if (trimmed.length < 2 || trimmed.length > 900) continue;
+                            if (trimmed.length < 2 || trimmed.length > 800) continue;
                             if (!/[a-zA-Z\\u00C0-\\u024F\\u0400-\\u04FF\\u4E00-\\u9FFF\\u3040-\\u30FF\\uAC00-\\uD7AF]/.test(trimmed)) continue;
                             var leadingMatch = raw.match(/^\\s*/);
                             var trailingMatch = raw.match(/\\s*$/);
@@ -1422,11 +1530,11 @@ final class WebViewPool {
                                 leading: leadingMatch ? leadingMatch[0] : '',
                                 trailing: trailingMatch ? trailingMatch[0] : ''
                             });
-                            if (entries.length >= 1050) break;
+                            if (entries.length >= 520) break;
                         }
 
                         var controls = document.querySelectorAll('input[type="submit"][value], input[type="button"][value], input[placeholder], textarea[placeholder]');
-                        for (var k = 0; k < controls.length && entries.length < 1200; k++) {
+                        for (var k = 0; k < controls.length && entries.length < 600; k++) {
                             var ctrl = controls[k];
                             if (ctrl.closest && ctrl.closest('.notranslate, #nova-yt-bottom-bar')) continue;
                             if ((ctrl.type === 'submit' || ctrl.type === 'button') && ctrl.value) {
@@ -1443,7 +1551,7 @@ final class WebViewPool {
                                     });
                                 }
                             }
-                            if (ctrl.placeholder && entries.length < 1200) {
+                            if (ctrl.placeholder && entries.length < 600) {
                                 var pTrim = ctrl.placeholder.trim();
                                 if (pTrim.length >= 2 && pTrim.length <= 200 && /[a-zA-Z\\u00C0-\\u024F]/.test(pTrim)) {
                                     entries.push({
@@ -1555,7 +1663,7 @@ final class WebViewPool {
                 } catch (e) {}
             };
 
-            window.__novaDarkScript = true;
+            window.__novaShieldDarkInit = true;
             \(darkJS)
 
             sweepAdContainers(true);
