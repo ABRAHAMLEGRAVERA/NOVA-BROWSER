@@ -238,29 +238,11 @@ struct SettingsView: View {
                     header: Text("Traductor"),
                     footer: Text("Cuando traduces una página, el texto visible se envía a Google Translate.")
                 ) {
-                    Picker("Idioma predeterminado", selection: Binding(
-                        get: { viewModel.settings.defaultTranslationLanguage },
-                        set: { lang in
-                            viewModel.updateSettings { $0.defaultTranslationLanguage = lang }
-                        }
-                    )) {
-                        ForEach(TranslationLanguage.allCases) { lang in
-                            Text(lang.displayName).tag(lang)
-                        }
-                    }
-
                     HStack {
-                        Text("Idiomas recordados por sitio")
+                        Text("Traducir a")
                         Spacer()
-                        Text("\(viewModel.settings.siteTranslationLanguages.count)")
+                        Text("Español")
                             .foregroundColor(.secondary)
-                    }
-
-                    if !viewModel.settings.siteTranslationLanguages.isEmpty {
-                        Button("Olvidar preferencias por sitio") {
-                            viewModel.updateSettings { $0.siteTranslationLanguages.removeAll() }
-                            viewModel.showToast("Preferencias de idioma por sitio restablecidas")
-                        }
                     }
                 }
 

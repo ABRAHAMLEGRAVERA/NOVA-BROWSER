@@ -173,6 +173,10 @@ final class WebViewPool {
         userContent.add(weakHandler, name: "novaBlobDownload")
         userContent.add(weakHandler, name: "novaJSError")
         userContent.addUserScript(Self.makeJSErrorMonitorScript())
+        userContent.addUserScript(Self.makeCompatPolyfillScript())
+        if settings.adBlockerEnabled && settings.enableYouTubeScripts {
+            userContent.addUserScript(Self.makeYouTubeAdPruneScript())
+        }
         userContent.addUserScript(Self.makeVideoAndFullscreenEarlyScript(
             enableBlobDownloadCapture: settings.enableBlobDownloadCapture
         ))
@@ -269,6 +273,10 @@ final class WebViewPool {
             let controller = runtime.webView.configuration.userContentController
             controller.removeAllUserScripts()
             controller.addUserScript(Self.makeJSErrorMonitorScript())
+            controller.addUserScript(Self.makeCompatPolyfillScript())
+            if settings.adBlockerEnabled && settings.enableYouTubeScripts {
+                controller.addUserScript(Self.makeYouTubeAdPruneScript())
+            }
             controller.addUserScript(Self.makeVideoAndFullscreenEarlyScript(
                 enableBlobDownloadCapture: settings.enableBlobDownloadCapture
             ))
@@ -501,6 +509,174 @@ final class WebViewPool {
 
     // MARK: - UserScripts
 
+    /// Adds ONLY APIs that iPadOS 15 WebKit lacks, and only when they are really missing (feature-detected).
+    /// Modern web apps (ChatGPT, Google, Next.js sites) throw on these and show their own error screen.
+    /// Nothing here pretends a capability exists that it cannot honour: Notification reports "denied".
+    private static func makeCompatPolyfillScript() -> WKUserScript {
+        let js = """
+        (function() {
+            if (window.__novaCompat) return;
+            window.__novaCompat = true;
+            function def(obj, name, fn) {
+                try {
+                    if (obj && typeof obj[name] === 'undefined') {
+                        Object.defineProperty(obj, name, { value: fn, writable: true, configurable: true });
+                    }
+                } catch (e) {}
+            }
+            try {
+                if (typeof AbortSignal !== 'undefined') {
+                    def(AbortSignal, 'timeout', function(ms) {
+                        var c = new AbortController();
+                        setTimeout(function() {
+                            try { c.abort(new DOMException('signal timed out', 'TimeoutError')); } catch (e) { c.abort(); }
+                        }, ms);
+                        return c.signal;
+                    });
+                    def(AbortSignal, 'any', function(signals) {
+                        var c = new AbortController();
+                        var list = Array.prototype.slice.call(signals || []);
+                        for (var i = 0; i < list.length; i++) {
+                            if (list[i].aborted) { c.abort(list[i].reason); return c.signal; }
+                            list[i].addEventListener('abort', (function(s) { return function() { c.abort(s.reason); }; })(list[i]), { once: true });
+                        }
+                        return c.signal;
+                    });
+                }
+            } catch (e) {}
+            try {
+                def(Array.prototype, 'toSorted', function(fn) { return this.slice().sort(fn); });
+                def(Array.prototype, 'toReversed', function() { return this.slice().reverse(); });
+                def(Array.prototype, 'toSpliced', function() { var a = this.slice(); a.splice.apply(a, arguments); return a; });
+                def(Array.prototype, 'with', function(i, v) { var a = this.slice(); var n = i < 0 ? a.length + i : i; if (n < 0 || n >= a.length) throw new RangeError('Invalid index'); a[n] = v; return a; });
+                def(Promise, 'withResolvers', function() {
+                    var resolve, reject;
+                    var promise = new Promise(function(res, rej) { resolve = res; reject = rej; });
+                    return { promise: promise, resolve: resolve, reject: reject };
+                });
+                def(Object, 'groupBy', function(items, cb) {
+                    var out = Object.create(null); var i = 0;
+                    for (var it of items) { var k = cb(it, i++); (out[k] = out[k] || []).push(it); }
+                    return out;
+                });
+                if (typeof URL !== 'undefined') {
+                    def(URL, 'canParse', function(u, b) { try { new URL(u, b); return true; } catch (e) { return false; } });
+                }
+            } catch (e) {}
+            try {
+                if (typeof window.requestIdleCallback === 'undefined') {
+                    window.requestIdleCallback = function(cb, opts) {
+                        var start = Date.now();
+                        return setTimeout(function() {
+                            cb({ didTimeout: false, timeRemaining: function() { return Math.max(0, 50 - (Date.now() - start)); } });
+                        }, 1);
+                    };
+                    window.cancelIdleCallback = function(id) { clearTimeout(id); };
+                }
+            } catch (e) {}
+            try {
+                // WKWebView has no Notification API. Web apps that read Notification.permission without a guard crash.
+                if (typeof window.Notification === 'undefined') {
+                    var N = function() { throw new TypeError('Notifications are not supported'); };
+                    N.permission = 'denied';
+                    N.maxActions = 0;
+                    N.requestPermission = function(cb) { if (typeof cb === 'function') { try { cb('denied'); } catch (e) {} } return Promise.resolve('denied'); };
+                    Object.defineProperty(window, 'Notification', { value: N, writable: true, configurable: true });
+                }
+            } catch (e) {}
+            try {
+                // Safari before 18 cannot iterate streams with for-await; streaming chat/AI sites rely on it.
+                if (typeof ReadableStream !== 'undefined' && typeof Symbol !== 'undefined' && Symbol.asyncIterator
+                    && !ReadableStream.prototype[Symbol.asyncIterator]) {
+                    var iter = function() {
+                        var reader = this.getReader();
+                        var it = {
+                            next: function() { return reader.read(); },
+                            return: function() { try { reader.releaseLock(); } catch (e) {} return Promise.resolve({ done: true, value: undefined }); }
+                        };
+                        it[Symbol.asyncIterator] = function() { return it; };
+                        return it;
+                    };
+                    Object.defineProperty(ReadableStream.prototype, Symbol.asyncIterator, { value: iter, writable: true, configurable: true });
+                    if (!ReadableStream.prototype.values) {
+                        Object.defineProperty(ReadableStream.prototype, 'values', { value: iter, writable: true, configurable: true });
+                    }
+                }
+            } catch (e) {}
+        })();
+        """
+        return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+    }
+
+    /// Removes the ad fields from YouTube's own player/next responses before the player reads them
+    /// (the "json-prune" technique). Unlike hiding elements or fast-forwarding ads, the ad is never scheduled.
+    /// Only known ad keys are deleted; if anything throws, the original response is returned untouched.
+    private static func makeYouTubeAdPruneScript() -> WKUserScript {
+        let js = """
+        (function() {
+            try {
+                var h = (location.hostname || '').toLowerCase();
+                var isYT = h === 'youtube.com' || h.endsWith('.youtube.com') || h === 'youtube-nocookie.com' || h.endsWith('.youtube-nocookie.com');
+                if (!isYT || window.__novaYTPrune) return;
+                window.__novaYTPrune = true;
+
+                var KEYS = ['adPlacements', 'playerAds', 'adSlots'];
+                function prune(o, depth) {
+                    try {
+                        if (!o || typeof o !== 'object' || depth > 3) return o;
+                        for (var i = 0; i < KEYS.length; i++) {
+                            if (Object.prototype.hasOwnProperty.call(o, KEYS[i])) {
+                                try { delete o[KEYS[i]]; } catch (e) { o[KEYS[i]] = undefined; }
+                            }
+                        }
+                        if (o.playerResponse) prune(o.playerResponse, depth + 1);
+                        if (o.response) prune(o.response, depth + 1);
+                        if (Array.isArray(o)) { for (var j = 0; j < o.length && j < 6; j++) prune(o[j], depth + 1); }
+                    } catch (e) {}
+                    return o;
+                }
+
+                var initial;
+                try {
+                    Object.defineProperty(window, 'ytInitialPlayerResponse', {
+                        configurable: true,
+                        get: function() { return initial; },
+                        set: function(v) { initial = prune(v, 0); }
+                    });
+                } catch (e) {}
+
+                var origFetch = window.fetch;
+                if (typeof origFetch === 'function') {
+                    window.fetch = function(input) {
+                        var p = origFetch.apply(this, arguments);
+                        var url = '';
+                        try { url = (typeof input === 'string') ? input : ((input && input.url) || ''); } catch (e) {}
+                        if (url.indexOf('/youtubei/v1/player') === -1 && url.indexOf('/youtubei/v1/next') === -1
+                            && url.indexOf('/youtubei/v1/reel/reel_item_watch') === -1 && url.indexOf('/youtubei/v1/get_watch') === -1) {
+                            return p;
+                        }
+                        return p.then(function(res) {
+                            try {
+                                if (!res || !res.ok) return res;
+                                return res.clone().json().then(function(json) {
+                                    prune(json, 0);
+                                    var headers = new Headers(res.headers);
+                                    headers.delete('content-length');
+                                    headers.delete('content-encoding');
+                                    var out = new Response(JSON.stringify(json), { status: res.status, statusText: res.statusText, headers: headers });
+                                    try { Object.defineProperty(out, 'url', { value: res.url }); } catch (e) {}
+                                    return out;
+                                }).catch(function() { return res; });
+                            } catch (e) { return res; }
+                        });
+                    };
+                }
+            } catch (e) {}
+        })();
+        """
+        return WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+    }
+
     private static func makeJSErrorMonitorScript() -> WKUserScript {
         let js = """
         (function() {
@@ -704,9 +880,66 @@ final class WebViewPool {
             window.__novaFindBestVideo = findBestVideo;
 
             var origReqFS = Element.prototype.requestFullscreen || Element.prototype.webkitRequestFullscreen;
+
+            function findVideoInside(target) {
+                try {
+                    if (!target) return null;
+                    if (target.tagName === 'VIDEO') return target;
+                    if (!target.querySelectorAll) return null;
+                    var vids = target.querySelectorAll('video');
+                    var best = null, bestArea = 0;
+                    for (var i = 0; i < vids.length; i++) {
+                        var r = vids[i].getBoundingClientRect();
+                        var area = r.width * r.height;
+                        if (area > bestArea) { bestArea = area; best = vids[i]; }
+                    }
+                    return best;
+                } catch (e) { return null; }
+            }
+
+            // The video must be the main content of the element asking for fullscreen (a player container),
+            // not a page that merely has a small video somewhere.
+            function videoDominates(video, target) {
+                try {
+                    if (target === video) return true;
+                    var vr = video.getBoundingClientRect();
+                    var tr = target.getBoundingClientRect();
+                    var tArea = Math.max(1, tr.width * tr.height);
+                    return (vr.width * vr.height) >= (0.4 * tArea) && vr.width > 120;
+                } catch (e) { return false; }
+            }
+
+            function watchNativeFullscreenExit(v) {
+                try {
+                    if (v.__novaFSWatch) return;
+                    v.__novaFSWatch = true;
+                    v.addEventListener('webkitendfullscreen', function() {
+                        // Leaving the iOS player pauses the element; resume it if it was playing.
+                        if (v.__novaWasPlayingFS && v.paused) {
+                            try { var p = v.play(); if (p && p.catch) p.catch(function() {}); } catch (e) {}
+                        }
+                        v.__novaWasPlayingFS = false;
+                    });
+                } catch (e) {}
+            }
+
             function novaEnterFullscreen() {
                 var target = this;
-                if (target && target.tagName !== 'VIDEO' && typeof origReqFS === 'function') {
+
+                // Prefer the native iOS player (PiP, AirPlay, system controls, smooth rotation) whenever the
+                // element is a video player. Sites keep their own fullscreen button; only the target changes.
+                var inner = findVideoInside(target);
+                if (inner && typeof inner.webkitEnterFullscreen === 'function' && inner.webkitSupportsFullscreen !== false
+                    && videoDominates(inner, target)) {
+                    try {
+                        inner.__novaWasPlayingFS = !inner.paused;
+                        watchNativeFullscreenExit(inner);
+                        inner.webkitEnterFullscreen();
+                        return Promise.resolve();
+                    } catch (err) {}
+                }
+
+                if (typeof origReqFS === 'function') {
                     try {
                         var res = origReqFS.apply(target, arguments);
                         if (res && typeof res.catch === 'function') {
@@ -726,12 +959,7 @@ final class WebViewPool {
                     try {
                         video.webkitEnterFullscreen();
                         return Promise.resolve();
-                    } catch (err) {}
-                }
-                if (typeof origReqFS === 'function') {
-                    try {
-                        return origReqFS.apply(target, arguments);
-                    } catch (e2) {}
+                    } catch (err2) {}
                 }
                 return Promise.resolve();
             }
@@ -1381,6 +1609,7 @@ final class WebViewPool {
                 function onYouTubeRouteChange() {
                     syncYouTubeMode();
                     setTimeout(reportVideoState, 260);
+                    setTimeout(function() { try { syncShortsURL(); ensureSaveButton(); } catch (e) {} }, 500);
                 }
 
                 syncYouTubeMode();
@@ -1426,6 +1655,117 @@ final class WebViewPool {
                     return false;
                 }
 
+                // ---- Shorts: keep the address (and therefore history / reload) on the short being watched ----
+                function currentActiveShortId() {
+                    try {
+                        var r = document.querySelector('ytd-reel-video-renderer[is-active]');
+                        if (!r) return null;
+                        var d = r.data || (r.__data && r.__data.data) || null;
+                        if (d) {
+                            var id = (d.command && d.command.reelWatchEndpoint && d.command.reelWatchEndpoint.videoId)
+                                || (d.navigationEndpoint && d.navigationEndpoint.reelWatchEndpoint && d.navigationEndpoint.reelWatchEndpoint.videoId)
+                                || d.videoId;
+                            if (id) return String(id);
+                        }
+                        var a = r.querySelector('a[href*="/shorts/"]');
+                        if (a) {
+                            var href = a.getAttribute('href') || '';
+                            var i = href.indexOf('/shorts/');
+                            if (i >= 0) {
+                                var cand = href.substring(i + 8).split('?')[0].split('&')[0].split('/')[0];
+                                if (cand.length >= 6) return cand;
+                            }
+                        }
+                    } catch (e) {}
+                    return null;
+                }
+
+                function syncShortsURL() {
+                    try {
+                        var path = location.pathname || '';
+                        if (path.indexOf('/shorts/') !== 0) return;
+                        var id = currentActiveShortId();
+                        if (!id) return;
+                        var current = path.substring(8).split('/')[0];
+                        if (id !== current) {
+                            history.replaceState(history.state, '', '/shorts/' + id);
+                        }
+                    } catch (e) {}
+                }
+
+                if (window.__novaShortsSync) clearInterval(window.__novaShortsSync);
+                window.__novaShortsSync = setInterval(function() {
+                    if (document.hidden) return;
+                    if ((location.pathname || '').indexOf('/shorts/') !== 0) return;
+                    syncShortsURL();
+                }, 900);
+
+                // ---- Watch page: a visible "Guardar" button right after Like / Dislike ----
+                function ytText(el) { return ((el && (el.getAttribute('aria-label') || el.textContent)) || '').toLowerCase(); }
+                var SAVE_WORDS = ['guardar', 'save', 'enregistrer', 'salvar', 'speichern', 'salva'];
+                function hasSaveWord(t) {
+                    for (var i = 0; i < SAVE_WORDS.length; i++) { if (t.indexOf(SAVE_WORDS[i]) !== -1) return true; }
+                    return false;
+                }
+
+                function openYouTubeSave() {
+                    try {
+                        // 1) A native Save button, if this layout shows one.
+                        var scope = document.querySelector('ytd-watch-metadata') || document.querySelector('ytm-slim-video-action-bar-renderer') || document;
+                        var buttons = scope.querySelectorAll('button[aria-label]');
+                        for (var i = 0; i < buttons.length; i++) {
+                            var b = buttons[i];
+                            if (b.closest && b.closest('#nova-yt-save-btn')) continue;
+                            if (hasSaveWord(ytText(b)) && (b.offsetParent !== null)) { b.click(); return; }
+                        }
+                        // 2) Otherwise open the overflow menu and press its "Save" entry.
+                        var more = null;
+                        for (var k = 0; k < buttons.length; k++) {
+                            var t = ytText(buttons[k]);
+                            if (t.indexOf('acciones') !== -1 || t.indexOf('more actions') !== -1 || t.indexOf('más') === 0 || t === 'more') { more = buttons[k]; }
+                        }
+                        if (!more) return;
+                        more.click();
+                        var tries = 0;
+                        var timer = setInterval(function() {
+                            tries++;
+                            var items = document.querySelectorAll('ytd-menu-service-item-renderer, ytm-menu-service-item-renderer, yt-list-item-view-model, ytd-menu-navigation-item-renderer');
+                            for (var n = 0; n < items.length; n++) {
+                                var txt = (items[n].textContent || '').toLowerCase();
+                                if (hasSaveWord(txt) && items[n].offsetParent !== null) {
+                                    clearInterval(timer);
+                                    items[n].click();
+                                    return;
+                                }
+                            }
+                            if (tries > 15) clearInterval(timer);
+                        }, 100);
+                    } catch (e) {}
+                }
+
+                function ensureSaveButton() {
+                    try {
+                        var path = (location.pathname || '').toLowerCase();
+                        var existing = document.getElementById('nova-yt-save-btn');
+                        if (path.indexOf('/watch') !== 0) {
+                            if (existing) existing.remove();
+                            return;
+                        }
+                        var like = document.querySelector('ytd-watch-metadata segmented-like-dislike-button-view-model, ytd-watch-metadata ytd-segmented-like-dislike-button-renderer, ytm-slim-video-action-bar-renderer segmented-like-dislike-button-view-model, ytm-segmented-like-dislike-button-renderer, ytm-like-button-renderer');
+                        if (!like || !like.parentNode) return;
+                        if (existing && existing.previousSibling === like) return;
+                        if (existing) existing.remove();
+                        var btn = document.createElement('button');
+                        btn.id = 'nova-yt-save-btn';
+                        btn.type = 'button';
+                        btn.setAttribute('aria-label', 'Guardar en una lista');
+                        btn.style.cssText = 'display:inline-flex;align-items:center;gap:6px;height:36px;padding:0 14px;margin-left:8px;border:0;border-radius:18px;background:rgba(127,127,127,0.2);color:inherit;font:500 14px/1 Roboto,Arial,sans-serif;cursor:pointer;-webkit-tap-highlight-color:transparent;vertical-align:middle;';
+                        btn.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M17 3H7a2 2 0 0 0-2 2v16l7-3 7 3V5a2 2 0 0 0-2-2z"/></svg><span>Guardar</span>';
+                        btn.addEventListener('click', function(ev) { ev.preventDefault(); ev.stopPropagation(); openYouTubeSave(); }, true);
+                        like.parentNode.insertBefore(btn, like.nextSibling);
+                    } catch (e) {}
+                }
+
                 var lastHref = location.href;
                 if (window.__novaYTInterval) {
                     clearInterval(window.__novaYTInterval);
@@ -1445,6 +1785,7 @@ final class WebViewPool {
                         sweepAdContainers(false);
                         attachScopedPlayerObserver();
                         keepShortsControlsVisible();
+                        ensureSaveButton();
                     }
                 }, 2500);
             }

@@ -518,7 +518,7 @@ final class DownloadManager: NSObject, ObservableObject {
             return
         }
         guard backgroundTaskID == .invalid else { return }
-        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "BrisavioDownloads") { [weak self] in
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "VelaDownloads") { [weak self] in
             Task { @MainActor in
                 // Pause active multi-thread segmented jobs cleanly on 30s expiration so partial segments remain resumable
                 if let self = self {

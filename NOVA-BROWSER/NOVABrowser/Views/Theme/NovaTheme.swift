@@ -2,9 +2,9 @@ import SwiftUI
 
 enum NovaMetrics {
     static let minTouchTarget: CGFloat = 44
-    static let toolbarHeight: CGFloat = 52
-    static let addressBarHeight: CGFloat = 36
-    static let cardCornerRadius: CGFloat = 14
+    static let toolbarHeight: CGFloat = 56
+    static let addressBarHeight: CGFloat = 40
+    static let cardCornerRadius: CGFloat = 16
     static let smallCornerRadius: CGFloat = 10
     static let cardSpacing: CGFloat = 14
 }
@@ -45,12 +45,12 @@ struct NovaPalette {
 
         if colorScheme == .dark {
             return NovaPalette(
-                chromeBackground: Color(hex: "#1C1C1E"),
+                chromeBackground: Color(hex: "#1B1B1E"),
                 canvasBackground: Color(hex: "#111113"),
                 elevatedSurface: Color(hex: "#2C2C2E"),
-                addressBarBackground: Color(hex: "#2C2C2F"),
+                addressBarBackground: Color(hex: "#2A2A2E"),
                 subtleFill: Color(hex: "#242426"),
-                border: Color(hex: "#38383A"),
+                border: Color(hex: "#303034"),
                 primaryText: Color(hex: "#FFFFFF"),
                 secondaryText: Color(hex: "#98989F"),
                 accent: Color(hex: "#0A84FF"),
@@ -61,12 +61,12 @@ struct NovaPalette {
             )
         } else {
             return NovaPalette(
-                chromeBackground: Color(hex: "#F2F2F7"),
+                chromeBackground: Color(hex: "#F7F7FA"),
                 canvasBackground: Color(hex: "#FFFFFF"),
                 elevatedSurface: Color(hex: "#FFFFFF"),
-                addressBarBackground: Color(hex: "#E3E3E8"),
+                addressBarBackground: Color(hex: "#ECECF1"),
                 subtleFill: Color(hex: "#EFEFF4"),
-                border: Color(hex: "#D1D1D6"),
+                border: Color(hex: "#DCDCE2"),
                 primaryText: Color(hex: "#1C1C1E"),
                 secondaryText: Color(hex: "#6E6E73"),
                 accent: Color(hex: "#007AFF"),
@@ -103,90 +103,74 @@ extension Color {
     }
 }
 
-struct BrisavioWingShape: Shape {
+/// Main sail of the Vela mark (curved triangle).
+struct VelaSailShape: Shape {
     func path(in rect: CGRect) -> Path {
-        let w = rect.width
-        let h = rect.height
+        let w = rect.width, h = rect.height
         var path = Path()
-
-        // Upper dynamic wing ribbon
-        path.move(to: CGPoint(x: w * 0.10, y: h * 0.30))
+        path.move(to: CGPoint(x: rect.minX + w * 0.20, y: rect.minY + h * 0.04))
         path.addCurve(
-            to: CGPoint(x: w * 0.92, y: h * 0.14),
-            control1: CGPoint(x: w * 0.36, y: h * 0.10),
-            control2: CGPoint(x: w * 0.66, y: h * 0.10)
+            to: CGPoint(x: rect.minX + w * 0.98, y: rect.minY + h * 0.96),
+            control1: CGPoint(x: rect.minX + w * 0.42, y: rect.minY + h * 0.26),
+            control2: CGPoint(x: rect.minX + w * 0.92, y: rect.minY + h * 0.52)
         )
-        path.addCurve(
-            to: CGPoint(x: w * 0.38, y: h * 0.44),
-            control1: CGPoint(x: w * 0.72, y: h * 0.32),
-            control2: CGPoint(x: w * 0.56, y: h * 0.40)
-        )
+        path.addLine(to: CGPoint(x: rect.minX + w * 0.20, y: rect.minY + h * 0.96))
         path.closeSubpath()
-
-        // Middle thrust ribbon
-        path.move(to: CGPoint(x: w * 0.14, y: h * 0.54))
-        path.addCurve(
-            to: CGPoint(x: w * 0.88, y: h * 0.40),
-            control1: CGPoint(x: w * 0.40, y: h * 0.40),
-            control2: CGPoint(x: w * 0.68, y: h * 0.38)
-        )
-        path.addCurve(
-            to: CGPoint(x: w * 0.36, y: h * 0.66),
-            control1: CGPoint(x: w * 0.68, y: h * 0.56),
-            control2: CGPoint(x: w * 0.52, y: h * 0.64)
-        )
-        path.closeSubpath()
-
-        // Lower swift tail ribbon
-        path.move(to: CGPoint(x: w * 0.22, y: h * 0.78))
-        path.addCurve(
-            to: CGPoint(x: w * 0.78, y: h * 0.66),
-            control1: CGPoint(x: w * 0.44, y: h * 0.68),
-            control2: CGPoint(x: w * 0.62, y: h * 0.66)
-        )
-        path.addCurve(
-            to: CGPoint(x: w * 0.34, y: h * 0.88),
-            control1: CGPoint(x: w * 0.60, y: h * 0.80),
-            control2: CGPoint(x: w * 0.46, y: h * 0.86)
-        )
-        path.closeSubpath()
-
         return path
     }
 }
 
-struct BrisavioEmblemView: View {
+/// Small companion sail.
+struct VelaJibShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width, h = rect.height
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX + w * 0.92, y: rect.minY + h * 0.24))
+        path.addCurve(
+            to: CGPoint(x: rect.minX + w * 0.02, y: rect.minY + h * 0.96),
+            control1: CGPoint(x: rect.minX + w * 0.78, y: rect.minY + h * 0.46),
+            control2: CGPoint(x: rect.minX + w * 0.16, y: rect.minY + h * 0.70)
+        )
+        path.addLine(to: CGPoint(x: rect.minX + w * 0.92, y: rect.minY + h * 0.96))
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// The Vela mark: two white sails on a blue-violet gradient. Static shapes only (cheap to render).
+struct VelaEmblemView: View {
     var size: CGFloat = 44
     var accent: Color
 
     var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+            RoundedRectangle(cornerRadius: size * 0.225, style: .continuous)
                 .fill(
                     LinearGradient(
-                        colors: [Color(hex: "#0A2463"), Color(hex: "#1E60D5"), Color(hex: "#0D1B2A")],
+                        colors: [Color(hex: "#4A8DFF"), Color(hex: "#5846EB")],
                         startPoint: .topLeading,
                         endPoint: .bottomTrailing
                     )
                 )
                 .frame(width: size, height: size)
-                .overlay(
-                    RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                        .stroke(Color.white.opacity(0.18), lineWidth: 0.8)
-                )
 
-            BrisavioWingShape()
-                .fill(
-                    LinearGradient(
-                        colors: [Color.white, accent.opacity(0.95), Color(hex: "#60A5FA")],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-                .frame(width: size * 0.70, height: size * 0.70)
+            ZStack {
+                VelaJibShape()
+                    .fill(Color.white.opacity(0.68))
+                    .frame(width: size * 0.19, height: size * 0.42)
+                    .offset(x: -size * 0.2, y: -size * 0.03)
+                VelaSailShape()
+                    .fill(Color.white)
+                    .frame(width: size * 0.40, height: size * 0.55)
+                    .offset(x: size * 0.07, y: -size * 0.04)
+                RoundedRectangle(cornerRadius: size * 0.017, style: .continuous)
+                    .fill(Color.white.opacity(0.92))
+                    .frame(width: size * 0.58, height: size * 0.033)
+                    .offset(x: 0, y: size * 0.30)
+            }
         }
-        .shadow(color: accent.opacity(0.24), radius: 8, x: 0, y: 4)
+        .shadow(color: Color.black.opacity(0.12), radius: size * 0.12, x: 0, y: size * 0.05)
     }
 }
 
-typealias NovaEmblemView = BrisavioEmblemView
+typealias NovaEmblemView = VelaEmblemView

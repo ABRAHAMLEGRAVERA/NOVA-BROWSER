@@ -41,31 +41,6 @@ struct TopToolbarView: View {
                     viewModel.goForward()
                 }
                 .keyboardShortcut("]", modifiers: .command)
-
-                if !isNarrowSplit {
-                    if !viewModel.activeTab.isStartPage {
-                        ToolbarIconButton(
-                            systemName: "house",
-                            accessibilityLabel: "Ir al inicio",
-                            isEnabled: true,
-                            width: buttonHitWidth,
-                            palette: palette
-                        ) {
-                            viewModel.goHome()
-                        }
-                    }
-
-                    ToolbarIconButton(
-                        systemName: "book",
-                        accessibilityLabel: "Favoritos e historial",
-                        isEnabled: true,
-                        width: buttonHitWidth,
-                        palette: palette
-                    ) {
-                        viewModel.libraryInitialTab = .bookmarks
-                        viewModel.showLibrary = true
-                    }
-                }
             }
 
             // Center Safari-style pill address & search bar
@@ -137,7 +112,7 @@ struct TopToolbarView: View {
                     text: $viewModel.addressBarText
                 )
                 .textFieldStyle(.plain)
-                .font(.system(size: 14, weight: .regular))
+                .font(.system(size: 15, weight: .regular))
                 .foregroundColor(palette.primaryText)
                 .keyboardType(.webSearch)
                 .autocapitalization(.none)
@@ -182,12 +157,12 @@ struct TopToolbarView: View {
                 }
             }
             .padding(.horizontal, isUltraNarrowSplit ? 8 : 10)
-            .frame(height: NovaMetrics.toolbarHeight - 16)
-            .frame(minWidth: isUltraNarrowSplit ? 120 : 180, maxWidth: 560)
+            .frame(height: NovaMetrics.addressBarHeight)
+            .frame(minWidth: isUltraNarrowSplit ? 120 : 180, maxWidth: 640)
             .background(palette.addressBarBackground)
             .overlay(
                 Capsule()
-                    .stroke(isAddressFocused ? palette.accent : palette.border.opacity(0.8), lineWidth: isAddressFocused ? 1.5 : 0.6)
+                    .stroke(isAddressFocused ? palette.accent.opacity(0.9) : Color.clear, lineWidth: 1.5)
             )
             .clipShape(Capsule())
             .frame(maxWidth: .infinity)
@@ -221,23 +196,11 @@ struct TopToolbarView: View {
                 }
 
                 if !isNarrowSplit && !viewModel.activeTab.isStartPage {
-                    translateMenuButton
+                    translateButton
                 }
 
-                if !isMediumSplit {
-                    ToolbarIconButton(
-                        systemName: viewModel.settings.forceDarkWebPages ? "moon.fill" : "moon",
-                        accessibilityLabel: "Forzar modo oscuro en páginas web",
-                        isEnabled: true,
-                        tintOverride: viewModel.settings.forceDarkWebPages ? palette.accent : nil,
-                        width: buttonHitWidth,
-                        palette: palette
-                    ) {
-                        viewModel.toggleForceDarkWebPages()
-                    }
-                }
-
-                if !isNarrowSplit {
+                // Downloads only shows up in the bar while something is downloading (it is always in the menu).
+                if !isNarrowSplit && (downloadManager.activeDownloadsCount > 0 || viewModel.activeTab.detectedVideoURLString != nil) {
                     downloadsButton
                 }
 
@@ -338,28 +301,13 @@ struct TopToolbarView: View {
                             )
                         }
 
-                        if viewModel.activeTab.isPageTranslated {
-                            Button {
-                                viewModel.restoreOriginalPage()
-                            } label: {
-                                Label("Ver página original", systemImage: "arrow.uturn.backward")
-                            }
-                        }
-
-                        Menu {
-                            ForEach(TranslationLanguage.allCases) { lang in
-                                Button {
-                                    viewModel.requestTranslateActivePage(to: lang)
-                                } label: {
-                                    if viewModel.activeTab.translatedLanguageName == lang.displayName {
-                                        Label("Traducido a \(lang.displayName)", systemImage: "checkmark")
-                                    } else {
-                                        Text("Traducir a \(lang.displayName)")
-                                    }
-                                }
-                            }
+                        Button {
+                            viewModel.toggleTranslation()
                         } label: {
-                            Label("Traducir página", systemImage: "character.bubble")
+                            Label(
+                                viewModel.activeTab.isPageTranslated ? "Ver idioma original" : "Traducir al español",
+                                systemImage: viewModel.activeTab.isPageTranslated ? "arrow.uturn.backward" : "character.bubble"
+                            )
                         }
 
                         if !viewModel.matchingCredentialsForActiveTab.isEmpty {
@@ -447,8 +395,8 @@ struct TopToolbarView: View {
                         Label("Ajustes de \(AppIdentity.displayName)", systemImage: "gearshape")
                     }
                 } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.system(size: 16, weight: .medium))
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 17, weight: .semibold))
                         .foregroundColor(palette.primaryText.opacity(0.88))
                         .frame(width: buttonHitWidth, height: NovaMetrics.minTouchTarget)
                         .contentShape(Rectangle())
@@ -460,38 +408,28 @@ struct TopToolbarView: View {
         .padding(.horizontal, isNarrowSplit ? 6 : 12)
         .frame(height: NovaMetrics.toolbarHeight)
         .background(palette.chromeBackground)
+        .onChange(of: viewportWidth) { newWidth in
+            viewModel.viewportWidthChanged(newWidth)
+        }
+        .overlay(
+            Rectangle()
+                .fill(palette.border.opacity(0.55))
+                .frame(height: 0.5),
+            alignment: .bottom
+        )
     }
 
-    private var translateMenuButton: some View {
+    private var translateButton: some View {
         let isTranslating = viewModel.activeTab.isTranslating
         let isTranslated = viewModel.activeTab.isPageTranslated
 
-        return Menu {
-            if isTranslated {
-                Button {
-                    viewModel.restoreOriginalPage()
-                } label: {
-                    Label("Ver idioma original", systemImage: "arrow.uturn.backward")
-                }
-                Divider()
-            }
-
-            ForEach(TranslationLanguage.allCases) { lang in
-                Button {
-                    viewModel.requestTranslateActivePage(to: lang)
-                } label: {
-                    if viewModel.activeTab.translatedLanguageName == lang.displayName {
-                        Label("Traducido a \(lang.displayName)", systemImage: "checkmark")
-                    } else {
-                        Text("Traducir a \(lang.displayName)")
-                    }
-                }
-            }
+        return Button {
+            viewModel.toggleTranslation()
         } label: {
             ZStack {
                 Image(systemName: isTranslated ? "character.bubble.fill" : "character.bubble")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundColor(isTranslated ? palette.accent : palette.primaryText.opacity(0.88))
+                    .font(.system(size: 16, weight: .regular))
+                    .foregroundColor(isTranslated ? palette.accent : palette.primaryText.opacity(0.82))
                     .opacity(isTranslating ? 0 : 1)
 
                 ProgressView()
@@ -501,7 +439,8 @@ struct TopToolbarView: View {
             .frame(width: buttonHitWidth, height: NovaMetrics.minTouchTarget)
             .contentShape(Rectangle())
         }
-        .accessibilityLabel(isTranslating ? "Traduciendo página" : "Traducir página")
+        .buttonStyle(.plain)
+        .accessibilityLabel(isTranslating ? "Traduciendo página" : (isTranslated ? "Ver idioma original" : "Traducir al español"))
     }
 
     private var downloadsButton: some View {
@@ -631,7 +570,7 @@ private struct ToolbarIconButton: View {
     var body: some View {
         Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 15, weight: .medium))
+                .font(.system(size: 17, weight: .regular))
                 .foregroundColor(
                     isEnabled
                         ? (tintOverride ?? palette.primaryText.opacity(0.88))

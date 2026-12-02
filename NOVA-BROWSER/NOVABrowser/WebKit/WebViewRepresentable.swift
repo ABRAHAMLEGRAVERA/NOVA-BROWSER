@@ -471,6 +471,19 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
     }
 
     // MARK: - WKNavigationDelegate
+    static func isGoogleSearchURL(_ url: URL?) -> Bool {
+        guard let host = url?.host?.lowercased() else { return false }
+        let isGoogle = host == "google.com" || host.hasPrefix("www.google.") || host.hasPrefix("google.")
+        guard isGoogle else { return false }
+        let path = url?.path ?? "/"
+        return path == "/" || path.isEmpty || path.hasPrefix("/search") || path.hasPrefix("/webhp")
+    }
+
+    static func prefersMobileLayoutForGoogleSearch(url: URL?, viewWidth: CGFloat) -> Bool {
+        guard viewWidth > 0, viewWidth < 900 else { return false }
+        return isGoogleSearchURL(url)
+    }
+
     func webView(
         _ webView: WKWebView,
         decidePolicyFor navigationAction: WKNavigationAction,
@@ -478,7 +491,15 @@ final class WebViewCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WK
         decisionHandler: @escaping (WKNavigationActionPolicy, WKWebpagePreferences) -> Void
     ) {
         preferences.allowsContentJavaScript = true
-        preferences.preferredContentMode = isDesktopModeEnabled() ? .desktop : .recommended
+        if isDesktopModeEnabled() {
+            preferences.preferredContentMode = .desktop
+        } else if Self.prefersMobileLayoutForGoogleSearch(url: navigationAction.request.url, viewWidth: webView.bounds.width) {
+            // Google Search in portrait: the desktop-class layout is wider than the 768 pt screen and shows up
+            // shifted to the right. Ask for the responsive (mobile) layout for that site only, in portrait only.
+            preferences.preferredContentMode = .mobile
+        } else {
+            preferences.preferredContentMode = .recommended
+        }
 
         guard let url = navigationAction.request.url else {
             decisionHandler(.allow, preferences)

@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>es</string>
 	<key>CFBundleDisplayName</key>
-	<string>Brisavio</string>
+	<string>Vela</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -29,13 +29,13 @@
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>
-	<string>Brisavio necesita acceso a la cámara solo cuando autorices a un sitio web a usarla.</string>
+	<string>Vela necesita acceso a la cámara solo cuando autorices a un sitio web a usarla.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Brisavio necesita acceso al micrófono solo cuando autorices a un sitio web a usarlo.</string>
+	<string>Vela necesita acceso al micrófono solo cuando autorices a un sitio web a usarlo.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Brisavio solo comparte tu ubicación con un sitio web cuando lo autorizas expresamente.</string>
+	<string>Vela solo comparte tu ubicación con un sitio web cuando lo autorizas expresamente.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
-	<string>Brisavio necesita permiso para guardar imágenes y vídeos descargados en tu fototeca.</string>
+	<string>Vela necesita permiso para guardar imágenes y vídeos descargados en tu fototeca.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoadsInWebContent</key>

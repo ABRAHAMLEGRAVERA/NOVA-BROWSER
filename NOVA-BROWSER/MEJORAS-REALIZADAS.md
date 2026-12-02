@@ -1,6 +1,6 @@
-# MEJORAS REALIZADAS — Brisavio v1.4.0 (build 14) para iPad Air 2 / iPadOS 15.8.9
+# MEJORAS REALIZADAS — Vela v1.4.0 (build 14) para iPad Air 2 / iPadOS 15.8.9
 
-Este documento registra todas las mejoras, correcciones y unificaciones aplicadas sobre el proyecto Xcode (esquema interno `NOVABrowser`, identificador `com.novabrowser.ipad`) para consolidar el rebranding y la auditoría integral hacia **Brisavio** en **iPad Air 2 (arm64 / A8X / 2 GB RAM, iPadOS 15.8.9, Swift 5.0)**.
+Este documento registra todas las mejoras, correcciones y unificaciones aplicadas sobre el proyecto Xcode (esquema interno `NOVABrowser`, identificador `com.novabrowser.ipad`) para consolidar el rebranding y la auditoría integral hacia **Vela** en **iPad Air 2 (arm64 / A8X / 2 GB RAM, iPadOS 15.8.9, Swift 5.0)**.
 
 ---
 
@@ -12,8 +12,8 @@ Este documento registra todas las mejoras, correcciones y unificaciones aplicada
   - Conjunto completo de iconos 3D en `NOVABrowser/Assets.xcassets/AppIcon.appiconset/*.png` (15 tamaños PNG RGB opacos sin canal alfa).
 - **Actualizados**:
   - `NOVABrowser.xcodeproj/project.pbxproj` (`MARKETING_VERSION = 1.4.0`, `CURRENT_PROJECT_VERSION = 14`, registro de `AppIdentity.swift`).
-  - `NOVABrowser/Info.plist` (`CFBundleDisplayName = Brisavio`, `$(MARKETING_VERSION)`, `$(CURRENT_PROJECT_VERSION)`, descripciones de permisos con marca Brisavio).
-  - `NOVABrowser/Base.lproj/LaunchScreen.storyboard` (etiqueta de lanzamiento `Brisavio`).
+  - `NOVABrowser/Info.plist` (`CFBundleDisplayName = Vela`, `$(MARKETING_VERSION)`, `$(CURRENT_PROJECT_VERSION)`, descripciones de permisos con marca Vela).
+  - `NOVABrowser/Base.lproj/LaunchScreen.storyboard` (etiqueta de lanzamiento `Vela`).
   - `NOVABrowser/Core/BrowserIdentity.swift`, `NOVABrowser/Core/FilterListParser.swift`, `NOVABrowser/Core/AdBlockerEngine.swift`.
   - `NOVABrowser/WebKit/WebViewPool.swift`, `NOVABrowser/WebKit/WebViewRepresentable.swift`.
   - `NOVABrowser/Storage/DownloadManager.swift`, `NOVABrowser/Storage/NovaDiagnosticsLogger.swift`.

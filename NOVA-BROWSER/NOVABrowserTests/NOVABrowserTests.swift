@@ -397,7 +397,7 @@ final class NOVABrowserTests: XCTestCase {
 
     func testPageTranslatorBatchingTaggedParsingAndLocalCatalog() {
         let nodes = [
-            TranslationTextNode(id: 0, text: "Welcome to NOVA"),
+            TranslationTextNode(id: 0, text: "Welcome to Vela"),
             TranslationTextNode(id: 1, text: "Fast browsing for iPad")
         ]
         let batches = PageTranslatorService.makeBatches(from: nodes, maxCharsPerBatch: 1800, maxItemsPerBatch: 30)
@@ -584,7 +584,7 @@ final class NOVABrowserTests: XCTestCase {
         XCTAssertEqual(vm.tabs.count, 1)
         XCTAssertTrue(vm.activeTab.isStartPage)
 
-        // Translation privacy confirmation keeps explicit language parameter (e.g. .french) even if default is .spanish
+        // Translation always targets Spanish; the privacy confirmation only records that the notice was seen
         vm.pendingTranslationLanguage = .french
         vm.confirmTranslationPrivacyAndTranslate(language: .french)
         XCTAssertTrue(vm.settings.hasSeenTranslationPrivacyNotice)

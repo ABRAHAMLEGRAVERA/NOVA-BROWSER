@@ -34,15 +34,15 @@ struct StartPageView: View {
                             .foregroundColor(palette.secondaryText)
                             .multilineTextAlignment(.center)
                     } else {
-                        BrisavioEmblemView(size: 56, accent: palette.accent)
+                        VelaEmblemView(size: 68, accent: palette.accent)
                         Text(AppIdentity.displayName)
-                            .font(.system(size: 26, weight: .bold, design: .rounded))
-                            .tracking(1.6)
+                            .font(.system(size: 28, weight: .semibold, design: .rounded))
+                            .tracking(0.8)
                             .foregroundColor(palette.primaryText)
                             .accessibilityAddTraits(.isHeader)
                     }
                 }
-                .padding(.top, 32)
+                .padding(.top, 44)
 
                 // Start Page Capsule Search Bar
                 HStack(spacing: 10) {
@@ -81,15 +81,15 @@ struct StartPageView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .frame(height: 44)
-                .frame(maxWidth: 540)
+                .frame(height: 50)
+                .frame(maxWidth: 580)
                 .background(palette.elevatedSurface)
                 .overlay(
                     Capsule()
                         .stroke(palette.border, lineWidth: 0.6)
                 )
                 .clipShape(Capsule())
-                .shadow(color: Color.black.opacity(0.05), radius: 8, x: 0, y: 3)
+                .shadow(color: Color.black.opacity(0.07), radius: 12, x: 0, y: 4)
 
                 // Quick Shortcuts Section
                 VStack(alignment: .leading, spacing: 12) {

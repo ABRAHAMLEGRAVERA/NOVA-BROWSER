@@ -1,6 +1,6 @@
 workflows:
   ios-nova-browser-unsigned:
-    name: Brisavio iPadOS (Unsigned IPA)
+    name: Vela iPadOS (Unsigned IPA)
     max_build_duration: 45
     instance_type: mac_mini_m2
     environment:
@@ -48,7 +48,7 @@ workflows:
       - /tmp/xcodebuild_logs/*.log
 
   ios-nova-browser-signed:
-    name: Brisavio iPadOS (Signed IPA - Requires Apple Profile)
+    name: Vela iPadOS (Signed IPA - Requires Apple Profile)
     max_build_duration: 45
     instance_type: mac_mini_m2
     integrations:

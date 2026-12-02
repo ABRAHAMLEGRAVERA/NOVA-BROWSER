@@ -10,7 +10,7 @@ enum AppIdentity {
            !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return name
         }
-        return "Brisavio"
+        return "Vela"
     }
 
     static var marketingVersion: String {
@@ -18,7 +18,7 @@ enum AppIdentity {
            !version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return version
         }
-        return "1.4.0"
+        return "6.0"
     }
 
     static var buildNumber: String {
@@ -26,7 +26,7 @@ enum AppIdentity {
            !build.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return build
         }
-        return "14"
+        return "60"
     }
 
     static var formattedVersion: String {
@@ -34,7 +34,7 @@ enum AppIdentity {
     }
 
     static var userAgentProductToken: String {
-        "Brisavio/\(marketingVersion) (iPadOS; build \(buildNumber))"
+        "Vela/\(marketingVersion) (iPadOS; build \(buildNumber))"
     }
 
     static var filesFolderDisplayPath: String {

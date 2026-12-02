@@ -189,12 +189,18 @@ final class BrowserViewModel: ObservableObject {
         }
     }
 
+    /// The translator always targets Spanish: one tap, no language questions.
     func preferredTranslationLanguage(for tab: BrowserTab) -> TranslationLanguage {
-        if let host = tab.currentHost,
-           let saved = settings.siteTranslationLanguages[URLResolver.normalizeDomainString(host)] {
-            return saved
+        .spanish
+    }
+
+    /// One-tap translate button: translates to Spanish, or restores the original if already translated.
+    func toggleTranslation() {
+        if activeTab.isPageTranslated {
+            restoreOriginalPage()
+        } else if !activeTab.isTranslating {
+            requestTranslateActivePage()
         }
-        return settings.defaultTranslationLanguage
     }
 
     private func observeAdBlocker() {
@@ -1001,7 +1007,7 @@ final class BrowserViewModel: ObservableObject {
     }
 
     func requestTranslateActivePage(to language: TranslationLanguage? = nil) {
-        let target = language ?? preferredTranslationLanguage(for: activeTab)
+        let target = TranslationLanguage.spanish
         if !settings.hasSeenTranslationPrivacyNotice {
             DispatchQueue.main.async { [weak self] in
                 self?.pendingTranslationLanguage = target
@@ -1012,7 +1018,8 @@ final class BrowserViewModel: ObservableObject {
     }
 
     func confirmTranslationPrivacyAndTranslate(language explicitLanguage: TranslationLanguage? = nil) {
-        let target = explicitLanguage ?? pendingTranslationLanguage ?? settings.defaultTranslationLanguage
+        _ = explicitLanguage
+        let target = TranslationLanguage.spanish
         pendingTranslationLanguage = nil
         settings.hasSeenTranslationPrivacyNotice = true
         store.saveSettings(settings)
@@ -1020,7 +1027,7 @@ final class BrowserViewModel: ObservableObject {
     }
 
     func translateActivePage(to language: TranslationLanguage? = nil) {
-        let target = language ?? preferredTranslationLanguage(for: activeTab)
+        let target = TranslationLanguage.spanish
         let tabID = activeTabID
         guard let idx = tabs.firstIndex(where: { $0.id == tabID }),
               !tabs[idx].isStartPage,
@@ -1709,11 +1716,53 @@ final class BrowserViewModel: ObservableObject {
                 tabs[idx].blankPageSuspected = false
                 tabs[idx].httpFallbackCandidateURLString = nil
                 tabs[idx].urlString = abs
+                if !tabs[idx].isIncognito && !tabs[idx].isLoading {
+                    scheduleSPAHistoryRecord(tabID: tabID, urlString: abs)
+                }
             }
             if tabID == activeTabID && !isEditingAddressBar {
                 addressBarText = abs
             }
         }
+    }
+
+    private var spaHistoryTasks: [UUID: Task<Void, Never>] = [:]
+    private var lastViewportWasNarrow: Bool?
+
+    /// Single-page sites (YouTube Shorts, feeds) change the address without loading a page. Record each
+    /// address the user actually stays on for a moment, so history entries open the right short.
+    private func scheduleSPAHistoryRecord(tabID: UUID, urlString: String) {
+        spaHistoryTasks[tabID]?.cancel()
+        spaHistoryTasks[tabID] = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            guard !Task.isCancelled, let self = self,
+                  let idx = self.tabs.firstIndex(where: { $0.id == tabID }),
+                  self.tabs[idx].urlString == urlString,
+                  !self.tabs[idx].isIncognito,
+                  !self.tabs[idx].isLoading,
+                  let url = URL(string: urlString) else { return }
+            var title = URLResolver.displayTitle(
+                for: url,
+                pageTitle: self.webViewPool.runtime(for: tabID)?.webView.title
+            )
+            if let host = url.host?.lowercased(), host.hasSuffix("youtube.com"), url.path.hasPrefix("/shorts/") {
+                title = "YouTube Short"
+            }
+            self.recordHistory(title: title, urlString: urlString)
+            self.spaHistoryTasks[tabID] = nil
+        }
+    }
+
+    /// Google Search needs a different content mode in portrait vs landscape; reload once when that flips.
+    func viewportWidthChanged(_ width: CGFloat) {
+        let narrow = width < 900
+        let previous = lastViewportWasNarrow
+        lastViewportWasNarrow = narrow
+        guard let previous = previous, previous != narrow,
+              let idx = activeTabIndex,
+              !tabs[idx].isDesktopMode,
+              WebViewCoordinator.isGoogleSearchURL(tabs[idx].currentURL) else { return }
+        webViewPool.runtime(for: tabs[idx].id)?.webView.reload()
     }
 
     func handleWebViewProgress(tabID: UUID?, progress: Double) {
